@@ -1,8 +1,7 @@
 # Held industrial FX — SEQ23 / Seed3
 
-Step buttons **1, 2, 3, 4, 9, 10, 11, 12 and 13** control the Kick Seed on
-every selected channel and page. They do not affect the selected channel's
-sound. Kick edits and retriggers remain routed to MIDI channel 15. Their
+Since v1.5.0 the step buttons are kick pads **only while the KICK channel is
+selected**; on every other track they edit that track's pattern as normal. Kick edits and retriggers remain routed to MIDI channel 15. Their
 quantized edges use actual kick events where noted below. The other industrial
 FX pads remain available when KICK is selected; ordinary step editing and
 Function shortcuts remain available elsewhere. Function + Erosion still
@@ -23,11 +22,11 @@ pad; amber marks earlier keys still held.
 | 6 | REVERSE (v1.5.0) | KICK channel only. Kicks play reversed from the next kick while held; release returns to the Menu 2 reverse setting. |
 | 7 | RANDOM CUE | KICK channel only. Rolls a new cue preset (pitch, decay, sometimes shape). Hear it with step 15, keep it with step 16. |
 | 8 | DRIVE (v1.5.0) | KICK channel only. Flips the selected Mackie/Tube amount while held: to full when it is below halfway, to clean when it is at or above halfway. Release restores the knob's value. |
-| 9 | RANDOM BPF (v1.5.0) | On any selected channel, holds a random three-layer Kick BPF, rolled once per hold. No retrigger. |
-| 10 | RATCHET | On any selected channel, internal Kick retriggers accelerate 1/4 → 1/8 → 1/16 → 1/32 across one bar. |
+| 9 | RANDOM BPF (v1.5.0) | holds a random three-layer Kick BPF, rolled once per hold. No retrigger. |
+| 10 | RATCHET | internal Kick retriggers accelerate 1/4 → 1/8 → 1/16 → 1/32 across one bar. |
 | 11 | KICK LEVEL DOWN | Ramps the kick to a quiet level over about two seconds; release restores it over about half a second. Press and release take effect at the next kick. |
-| 12 | DUB ECHO | On any selected channel, shortens new kick decays and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
-| 13 | GROUND SCREAM (v1.5.0) | On any normal (non-synth) channel, plays crackle, 500 ms silence and a four-second solo 50 Hz feedback scream. Kick hits then return at 150 ms decay and ramp up over four seconds; the scream ducks on kicks and fades after release (at once if the transport is stopped). |
+| 12 | DUB ECHO | shortens new kick decays and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
+| 13 | GROUND SCREAM (v1.5.0) | plays crackle, 500 ms silence and a four-second solo 50 Hz feedback scream. Kick hits then return at 150 ms decay and ramp up over four seconds; the scream ducks on kicks and fades after release (at once if the transport is stopped). |
 | 14–16 | PREVIOUS / AUDITION / KEEP | KICK channel only. 14 returns to the previous kick, holding 15 plays the cue, 16 keeps the cue. |
 
 FUNCTION + steps 1–3 bypass these pads and stay the knob-loop record

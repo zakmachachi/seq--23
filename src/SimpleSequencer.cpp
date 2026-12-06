@@ -1202,28 +1202,30 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   // Show what a kick pad does on screen 2 while KICK is selected.
   if(i<NUM_STEPS && isKickChannel(selectedChannel) && !recordKey)noteKickPad(i,true);
 
-  // Dedicated kick controls are global: they work from every row
-  // and menu, and their state changes only at an actual MIDI-15 kick.
+  // Kick pads only exist while the KICK channel is selected; on every other
+  // track the step buttons edit that track's pattern as normal.
+  const bool kickPads = i<NUM_STEPS && isKickChannel(selectedChannel) && !recordKey;
   int8_t kickGesture=-1;
   if(i==0)kickGesture=0;       // step 1: temporary mute
   else if(i==1)kickGesture=1;  // step 2: random 140..800 Hz HPF
   else if(i==2)kickGesture=2;  // step 3: temporary +1 semitone
   else if(i==3)kickGesture=4;  // step 4: temporary 40 ms decay
-  if(recordKey)kickGesture=-1;
+  if(!kickPads)kickGesture=-1;
   if(kickGesture>=0){
     kickHeldButtonDown[(uint8_t)kickGesture]=true;
+    kickPadClaimMask|=(uint16_t)(1u<<i);
     pendingToggle[i]=false;heldStep=-1;
     Serial.print("KICK GESTURE DOWN step ");Serial.println(i+1);
     return;
   }
-  if(i==10){kickHeldButtonDown[3]=true;pendingToggle[i]=false;heldStep=-1;return;}
-  if(i==11){
-    if(isKickChannel(selectedChannel)){kickDubGestureMask|=1u;kickDubButtonHeld=true;}
+  if(kickPads && i==10){kickHeldButtonDown[3]=true;kickPadClaimMask|=(uint16_t)(1u<<i);pendingToggle[i]=false;heldStep=-1;return;}
+  if(kickPads && i==11){
+    kickDubGestureMask|=1u;kickDubButtonHeld=true;kickPadClaimMask|=(uint16_t)(1u<<i);
     pendingToggle[i]=false;heldStep=-1;return;
   }
-  if(i==12){
-    // Step 13: GROUND SCREAM on the Kick Seed while held (from any normal row).
-    if(!synthMachine(selectedChannel))kickScreamHeld=true;
+  if(kickPads && i==12){
+    // Step 13: GROUND SCREAM on the Kick Seed while held.
+    kickScreamHeld=true;kickPadClaimMask|=(uint16_t)(1u<<i);
     pendingToggle[i]=false;heldStep=-1;return;
   }
   if(i==4&&synthMachine(selectedChannel)){
@@ -1243,11 +1245,10 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     if(i==15){kickPresetPending=2;pendingToggle[i]=false;heldStep=-1;return;} // step 16: commit cue
   }
 
-  // On other channels only pads 9/10 are claimed here; they always address the
-  // Kick Seed. The remaining industrial pads stay available on the KICK row.
+  // Held-FX pads (5, 9, 10) on the KICK row only.
   // Claim before Function shortcuts/pattern editing, so FX cannot alter steps.
   heldFxButtons.Scope(1);
-  if(i<NUM_STEPS && !recordKey && (isKickChannel(selectedChannel)||i==8||i==9) && heldFxButtons.Press(i)){
+  if(kickPads && heldFxButtons.Press(i)){
     pendingToggle[i]=false;heldStep=-1;return;
   }
 
@@ -1332,26 +1333,30 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
 void SimpleSequencer::onKeyRelease(uint8_t row, uint8_t col){
   uint8_t i = matrixIndex(row,col);
   if(i<NUM_STEPS)noteKickPad(i,false);
+  // Only steps that were claimed as kick pads on press are released as pads,
+  // so the same steps still toggle notes on other tracks.
+  const bool claimed = i<16 && (kickPadClaimMask&(1u<<i));
+  if(claimed)kickPadClaimMask&=(uint16_t)~(1u<<i);
   int8_t kickGesture=-1;
   if(i==0)kickGesture=0;
   else if(i==1)kickGesture=1;
   else if(i==2)kickGesture=2;
   else if(i==3)kickGesture=4;
-  if(kickGesture>=0){
+  if(claimed && kickGesture>=0){
     kickHeldButtonDown[(uint8_t)kickGesture]=false;
     pendingToggle[i]=false;if(heldStep==int8_t(i))heldStep=-1;
     Serial.print("KICK GESTURE UP step ");Serial.println(i+1);
     return;
   }
-  if(i==10){kickHeldButtonDown[3]=false;pendingToggle[i]=false;return;}
+  if(claimed && i==10){kickHeldButtonDown[3]=false;pendingToggle[i]=false;return;}
   if(i==4&&acidTriggerBlockHeld){acidTriggerBlockHeld=false;pendingToggle[i]=false;return;}
   if(i==11&&(kickDubGestureMask&1u)){
     kickDubGestureMask&=(uint8_t)~1u;kickDubButtonHeld=kickDubGestureMask!=0;pendingToggle[i]=false;
     if(!kickDubButtonHeld&&midiSendMessage(0xB0|softsynth::KICK_CHANNEL,heldfx::KICK_DUB_ECHO,0,true))kickDubActive=false;
     return;
   }
-  if(i==11&&isKickChannel(selectedChannel)){pendingToggle[i]=false;return;}
-  if(i==12&&kickScreamHeld){
+  if(claimed && i==11){pendingToggle[i]=false;return;}
+  if(claimed && i==12&&kickScreamHeld){
     kickScreamHeld=false;pendingToggle[i]=false; // serviceKickPadOverrides() sends the release
     return;
   }

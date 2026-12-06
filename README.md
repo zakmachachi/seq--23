@@ -113,27 +113,27 @@ Teensy MIDI OUT is pin 20 (Serial5 TX), through a standard MIDI driver circuit. 
 - **Mackie** is a two-stage desk-style drive. **Tube** is the v1.4.0 Tube again
 - Menu 3 on a KICK channel is Euclid again; it replaces only the kick generator's rhythm
 
-**Performance pads.** The step buttons play kick effects while held. Most take effect from the next kick, so they stay on the beat.
+**Performance pads.** With the KICK channel selected, the step buttons play kick effects while held; on every other track they edit the pattern as normal. Most take effect from the next kick, so they stay on the beat.
 
-| Step | While held | Works from |
-|---|---|---|
-| 1 | Mutes new kick hits; tails keep ringing | any track |
-| 2 | Random high-pass, 140–800 Hz | any track |
-| 3 | Kick up one semitone | any track |
-| 4 | 40 ms decay | any track |
-| 6 | **REVERSE**: kicks play reversed | KICK |
-| 7 | Rolls a random variation of the kick (the cue) | KICK |
-| 8 | **DRIVE**: Mackie/Tube flips, to full if it is below halfway, to clean if it is above | KICK |
-| 9 | Random BPF, held | any track |
-| 10 | Ratchet: 1/4 → 1/8 → 1/16 → 1/32 across one bar | any track |
-| 11 | Kick fades down over 2 s, back in ½ s | any track |
-| 12 | Dub echo | KICK |
-| 13 | **GROUND SCREAM**: a crackle, half a second of silence, then a 50 Hz roar; kicks come back underneath after 4 s | any normal track |
-| 14 | Back to the previous kick | KICK |
-| 15 | Hear the cue instead of the kick | KICK |
-| 16 | Keep the cue | KICK |
+| Step | While held |
+|---|---|
+| 1 | Mutes new kick hits; tails keep ringing |
+| 2 | Random high-pass, 140–800 Hz |
+| 3 | Kick up one semitone |
+| 4 | 40 ms decay |
+| 6 | **REVERSE**: kicks play reversed |
+| 7 | Rolls a random variation of the kick (the cue) |
+| 8 | **DRIVE**: Mackie/Tube flips, to full if it is below halfway, to clean if it is above |
+| 9 | Random BPF, held |
+| 10 | Ratchet: 1/4 → 1/8 → 1/16 → 1/32 across one bar |
+| 11 | Kick fades down over 2 s, back in ½ s |
+| 12 | Dub echo |
+| 13 | **GROUND SCREAM**: a crackle, half a second of silence, then a 50 Hz roar; kicks come back underneath after 4 s |
+| 14 | Back to the previous kick |
+| 15 | Hear the cue instead of the kick |
+| 16 | Keep the cue |
 
-- **These steps no longer edit patterns.** On the KICK channel every step is a pad; on other tracks steps 1–4 and 9–13 are
+- **On the KICK channel every step is a pad**, so program the kick's own rhythm with Euclid or the kick generator
 - **Screen 2 shows what a pad does** while you hold it on the KICK channel, with live values: the high-pass frequency, the note step 3 will play, the cue's settings, or the drive change, e.g. `MACKIE 30% > 100%`
 - **FUNCTION + steps 1–3** are still the knob-loop record controls: keep an edit, turn a movement into a loop, clear the loops
 - The full reference is in [HELD_FX.md](HELD_FX.md) and [KICK_MENU2.md](KICK_MENU2.md)

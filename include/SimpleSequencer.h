@@ -249,6 +249,7 @@ class SimpleSequencer {
     uint8_t kickPadDriveSent=255, kickPadDriveCC=48, kickPadDriveUserSeen=255;
     bool kickScreamHeld=false, kickScreamSent=false;
     void serviceKickPadOverrides();
+    uint16_t kickPadClaimMask=0;   // steps claimed as kick pads on press (1-4, 11-13)
     void noteKickPad(uint8_t i,bool down);
     bool kickPadOverlayActive(uint32_t now) const;
     void drawKickPadOverlay(uint32_t now);
