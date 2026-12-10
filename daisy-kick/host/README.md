@@ -27,12 +27,15 @@ The MIDI CC controls use normalized values 0..1: `mackie` / `mackamt`,
 arguments such as `line`, `sub`, `punch`, `hpf` and `lpf` for script
 compatibility, but those controls are bypassed in this raw phase. `bpm` sets the
 firmware tempo used for the tail gate.
-`model=0` selects Mackie; `model=1` selects Tube. `reverse=1` enables reverse.
+`model=0` selects Mackie, `model=1` Tube, and `model=2` RAT. `ratamt` controls
+RAT distortion (the same shared DSP core used by the Acid Seed); `reverse=1`
+enables reverse.
 `note` is a MIDI note number. `sweeptime` maps to 4..100 ms, with the measured
 909 sweep at the midpoint (31 ms). SHAPE reaches the measured 909 start ratio
 at its midpoint, has finer travel near a steady bass note, and extends to a
-four-octave pitch start at maximum. DECAY maps to a 40..600 ms T30 after the
-fixed 60 ms body plateau. BPF is one variable-centre band on the Mackie/Tube
+four-octave pitch start at maximum. DECAY maps from 40 ms to a tempo-relative
+16-beat T30 after the 100 ms impact section; maximum is an indefinite sustain
+that releases smoothly when DECAY is lowered. BPF is one variable-centre band on the Mackie/Tube
 send, not a stack; the dry kick remains present.
 
 `externalhz` and `externallevel` generate a sine on the external input.

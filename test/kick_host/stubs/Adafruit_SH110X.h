@@ -4,6 +4,7 @@
 #include <sstream>
 #include <fstream>
 #include <cassert>
+#include <type_traits>
 #define SH110X_WHITE 1
 #define SH110X_BLACK 0
 class Adafruit_SH1106G {
@@ -22,6 +23,10 @@ public:
    texts.push_back(s);
    svg<<"<text x='"<<x<<"' y='"<<y+7*size<<"' fill='"<<ink(color)<<"' font-family='monospace' font-size='"<<8*size<<"' textLength='"<<std::string(s).size()*6*size<<"' lengthAdjust='spacingAndGlyphs'>"<<s<<"</text>";
  }
+ void print(char c){char s[2]={c,0};print(s);}
+ template<class T,typename std::enable_if<std::is_arithmetic<T>::value,int>::type=0>
+ void print(T value){std::ostringstream out;out<<value;print(out.str().c_str());}
+ void print(float value,int decimals){std::ostringstream out;out.setf(std::ios::fixed);out.precision(decimals);out<<value;print(out.str().c_str());}
  void drawRect(int x,int y,int w,int h,int c){rect(x,y,w,h,c,false);}
  void fillRect(int x,int y,int w,int h,int c){rect(x,y,w,h,c,true);}
  void rect(int x,int y,int w,int h,int c,bool fill){svg<<"<rect x='"<<x<<"' y='"<<y<<"' width='"<<w<<"' height='"<<h<<"' fill='"<<(fill?ink(c):"none")<<"' stroke='"<<ink(c)<<"' stroke-width='.6'/>";}

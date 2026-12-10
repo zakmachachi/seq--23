@@ -533,7 +533,7 @@ void SimpleSequencer::syncAudioMachine(uint8_t ch){
   else if(sc){sendAcidCC(ch,96,screechLevel[ch]);sendAcidCC(ch,97,screechStyle[ch]);}
   else {sendAcidCC(ch,26,24);sendAcidCC(ch,27,45);sendAcidCC(ch,28,acidLevel[ch]);sendAcidCC(ch,30,acidModded[ch]?127:0);}
   for(uint8_t i=0;i<6;++i)sendAcidCC(ch,softsynth::FX_BASE+i,synthFx[ch][i]);
-  sendAcidCC(ch,softsynth::DIST_MODEL,synthMackie[ch]?127:0);
+  sendAcidCC(ch,softsynth::DIST_MODEL,synthDistModel[ch]?64:0);
   sendAcidCC(ch,softsynth::SKITTER,skitterEnabled[ch]?skitterTiming[ch]+1:0);
   sendAcidCC(ch,softsynth::ACID_COMP_AMOUNT,acidCompAmount[ch]);
   sendAcidCC(ch,softsynth::ACID_COMP_ENABLE,acidCompEnabled[ch]?127:0);
@@ -544,7 +544,10 @@ void SimpleSequencer::syncAudioMachine(uint8_t ch){
 
 void SimpleSequencer::cycleAudioMachine(uint8_t ch){
   if(ch>=NUM_CHANNELS||ch==3)return;
-  uint8_t next=(audioMachine[ch]+1)%AM_COUNT;
+  // The Acid Seed build is Open303-only. Keep its choice as a simple
+  // NONE/ACID toggle; non-Kick patterns can use it independently of the
+  // trigger generator selected on this row.
+  uint8_t next=audioMachine[ch]==AM_NONE?AM_ACID:AM_NONE;
   if(audioMachine[ch]==AM_NONE&&next!=AM_NONE&&!assignSynthMidiChannel(ch))return;
   uint32_t primask;
   __asm__ volatile ("mrs %0, primask" : "=r" (primask) :: "memory");
@@ -1209,7 +1212,7 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   if(i==0)kickGesture=0;       // step 1: temporary mute
   else if(i==1)kickGesture=1;  // step 2: random 140..800 Hz HPF
   else if(i==2)kickGesture=2;  // step 3: temporary +1 semitone
-  else if(i==3)kickGesture=4;  // step 4: temporary 40 ms decay
+  else if(i==3)kickGesture=4;  // step 4: temporary half of the configured decay
   if(!kickPads)kickGesture=-1;
   if(kickGesture>=0){
     kickHeldButtonDown[(uint8_t)kickGesture]=true;
@@ -1555,11 +1558,11 @@ void SimpleSequencer::onPotButtonPress(uint8_t pot){
     }
     return;
   }
-  // Knob 2 selects the distortion character from either the physical Menu 2
-  // voice page or the synth FX page; its rotation remains the page parameter.
+  // Knob 2 toggles the optional RAT stage on the synth FX page or voice page;
+  // its rotation remains the corresponding amount control.
   if((activeMenu==6 || activeMenu==2) && synthMachine(selectedChannel) && pot==1){
-    synthMackie[selectedChannel]=!synthMackie[selectedChannel];
-    sendAcidCC(selectedChannel,softsynth::DIST_MODEL,synthMackie[selectedChannel]?127:0);
+    synthDistModel[selectedChannel]^=1u;
+    sendAcidCC(selectedChannel,softsynth::DIST_MODEL,synthDistModel[selectedChannel]?64:0);
     lastTouchedPot=1;lastPotTouchMs=millis();return;
   }
   if(activeMenu==2 && synthMachine(selectedChannel) && audioMachine[selectedChannel]==AM_ACID && pot==0){
@@ -1761,7 +1764,7 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
   // Euclid page: pulses=fast(3), offset=fast(3), scale=slow(5), velocity=med(3), gate=med(3).
   static const uint8_t divNotes[6]       = {3, 12, 3, 1, 3, 3};
   static const uint8_t divEuclid[6]      = {3, 3, 5, 3, 3, 1}; // pot 6 = slide%, native sensitivity
-  static const uint8_t divTrigMachine[6] = {5, 4, 2, 3, 3, 3}; // density (pot2) slower for kick's 0..12 range
+  static const uint8_t divTrigMachine[6] = {1, 4, 2, 3, 3, 1}; // machine select/fill toggle respond one detent at a time
   static const uint8_t divAnalog[6]      = {2, 2, 2, 2, 2, 2}; // CV outs: uniform, ~0.05V per detent
   static const uint8_t divDefault[6]     = {3, 12, 3, 3, 3, 3};
   static int potAcc[6] = {0,0,0,0,0,0};
@@ -2183,9 +2186,16 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
         int v = (int)trigMachine[ch] + ticks;
         const int N = (int)TM_COUNT;
         v = ((v % N) + N) % N;
+        const uint8_t oldRoute=outputMidiChannel(ch);
+        const uint8_t oldNote=lastNotePlaying[ch];
         bool enteringKick = v == TM_KICK && trigMachine[ch] != TM_KICK;
         trigMachine[ch] = (uint8_t)v;
-        if(enteringKick && !synthMachine(ch)){ channelVelocity[ch]=64; kickTailMod[ch]=0; }
+        if(enteringKick){ channelVelocity[ch]=64; kickTailMod[ch]=0; }
+        const uint8_t newRoute=outputMidiChannel(ch);
+        if(oldRoute!=newRoute&&oldNote<128){
+          midiSendNoteOff(oldRoute,oldNote,0);
+          lastNotePlaying[ch]=255;noteOffTick[ch]=0;ratchetIntervalTicks[ch]=0;
+        }
         // Newly-selected machines start at their skeleton (density 0) with a
         // fresh accumulation, so you always dial extras up from nothing.
         trigDensity[ch] = 0;
@@ -2415,7 +2425,9 @@ void SimpleSequencer::saveState() {
   data.savedKickErosionFreq=kickPerformance.parameterValue(KickPerformance::EROSION_FREQ);
   data.savedKickBitcrush = kickPerformance.parameterValue(KickPerformance::BITCRUSH);
   kickMixer.saveTo(data.savedKickMixer);
-  for (uint8_t i = 0; i < 3; i++) data.savedV14Reserved[i] = 0;
+  data.savedV14Reserved[0]=kickPerformance.parameterValue(KickPerformance::RAT);
+  data.savedV14Reserved[1]=kickMixer.microtiming();
+  data.savedV14Reserved[2]=0;
 
   for (uint8_t c = 0; c < NUM_CHANNELS; c++) {
     data.savedNoteLenIdx[c] = noteLenIdx[c];
@@ -2561,6 +2573,7 @@ void SimpleSequencer::loadState() {
       KickMixer::SavedState mix = data.savedKickMixer;
       if (!isV24 && data.magicNumber != SAVE_MAGIC_V23) mix = KickMixer::SavedState{};
       kickPerformance.restoreFrom(data.savedKickPerformance);
+      kickPerformance.setParameterValue(KickPerformance::RAT, isV25 ? data.savedV14Reserved[0] : 0);
       kickPerformance.setParameterValue(KickPerformance::BITCRUSH,
           hasV19KickState && data.savedKickBitcrush <= 127 ? data.savedKickBitcrush : 0);
       kickPerformance.setParameterValue(KickPerformance::EROSION,
@@ -2570,6 +2583,8 @@ void SimpleSequencer::loadState() {
       kickPerformance.restoreFx(hasV21KickState ? data.savedKickFx : KickPerformance::FxState{});
       kickPerformance.setParameterValue(KickPerformance::PITCH,hasV22KickState && data.savedKickPitch<=127 ? data.savedKickPitch:64);
       kickMixer.restoreFrom(mix);
+      kickMixer.setMicrotiming(isV25 ? data.savedV14Reserved[1] : 0);
+      kickMicrotiming=kickMixer.microtiming();
     }
     if (hasKickSweepState) {
       bool v15 = data.magicNumber != SAVE_MAGIC_V14;
@@ -2804,10 +2819,10 @@ bool SimpleSequencer::isStepActive(uint8_t ch, uint16_t step){
     uint8_t ov = machineOverlay[ch][step];
     if (ov == 1) return true;
     if (ov == 2) return false;
-    // Euclid replaces only the kick trigger rhythm; it leaves the current
-    // key, pitch and sound controls untouched.
-    if (trigMachine[ch] == TM_KICK && euclidEnabled[ch]) return euclidPattern[ch][step];
-    bool on = machinePattern[ch][s];
+    // Euclid replaces only the kick trigger rhythm; continue through the same
+    // fill-only filter below so this control works in either rhythm mode.
+    bool on = (trigMachine[ch] == TM_KICK && euclidEnabled[ch])
+               ? euclidPattern[ch][step] : machinePattern[ch][s];
     // Kick "extras as fill" toggle: non-base kicks only fire while Fill is held
     if (on && trigMachine[ch] == TM_KICK && kickExtrasAreFills[ch]){
       uint8_t src = (s + NUM_STEPS - trigShift[ch]) % NUM_STEPS;
@@ -3049,10 +3064,11 @@ uint8_t SimpleSequencer::notesLaneValue(uint8_t ch, uint8_t param) const {
 // every step already carries a concrete pitch, gate and velocity, so writing
 // the channel default would be ignored, and writing the steps themselves
 // would compound away the pattern within a few bars.
-int SimpleSequencer::notesLaneOffset(uint8_t ch, uint8_t param) const {
+int SimpleSequencer::notesLaneOffset(uint8_t ch, uint8_t param,uint8_t stepOverride) const {
   const NotesMotionLane& lane = notesLanes[ch][param];
   if (!lane.active) return 0;
-  return (int)lane.slot[currentStep] - (int)lane.base;
+  const uint8_t step=stepOverride==255?(uint8_t)currentStep:stepOverride;
+  return (int)lane.slot[step%NUM_STEPS] - (int)lane.base;
 }
 
 void SimpleSequencer::rollBakedVelocity(uint8_t ch){
@@ -3214,6 +3230,7 @@ void SimpleSequencer::onFunctionPressed(){
     kickPerformance.saveTo(snapKickPerf);
     snapKickFx=kickPerformance.fxState();
     snapKickPitch=kickPerformance.parameterValue(KickPerformance::PITCH);
+    snapKickRat=kickPerformance.parameterValue(KickPerformance::RAT);
     snapKickErosion=kickPerformance.parameterValue(KickPerformance::EROSION);
     snapKickErosionFreq=kickPerformance.parameterValue(KickPerformance::EROSION_FREQ);
     snapKickBitcrush = kickPerformance.parameterValue(KickPerformance::BITCRUSH);
@@ -3250,7 +3267,7 @@ void SimpleSequencer::onFunctionReleased(){
     } else {
       // restoreFrom re-sends every CC, so the Daisy follows the revert too.
       if (snapKind == 1) restoreChannel(snapBack);
-      else if (snapKind == 2) { restoreChannel(snapBack); kickMixer.restoreFrom(snapKickMix); const uint16_t pendingResets = kickPerformance.pendingResetMask(); kickPerformance.restoreFrom(snapKickPerf); kickPerformance.setParameterValue(KickPerformance::BITCRUSH,snapKickBitcrush); kickPerformance.setParameterValue(KickPerformance::EROSION,snapKickErosion); kickPerformance.setParameterValue(KickPerformance::EROSION_FREQ,snapKickErosionFreq); kickPerformance.restoreFx(snapKickFx); kickPerformance.setParameterValue(KickPerformance::PITCH,snapKickPitch); kickPerformance.restorePendingResets(pendingResets); }
+      else if (snapKind == 2) { restoreChannel(snapBack); kickMixer.restoreFrom(snapKickMix); const uint16_t pendingResets = kickPerformance.pendingResetMask(); kickPerformance.restoreFrom(snapKickPerf); kickPerformance.setParameterValue(KickPerformance::RAT,snapKickRat); kickPerformance.setParameterValue(KickPerformance::BITCRUSH,snapKickBitcrush); kickPerformance.setParameterValue(KickPerformance::EROSION,snapKickErosion); kickPerformance.setParameterValue(KickPerformance::EROSION_FREQ,snapKickErosionFreq); kickPerformance.restoreFx(snapKickFx); kickPerformance.setParameterValue(KickPerformance::PITCH,snapKickPitch); kickPerformance.restorePendingResets(pendingResets); }
       else if (snapKind == 3) kickMixer.restoreFrom(snapKickMix);
       Serial.println("SNAP revert");
     }
@@ -3628,6 +3645,41 @@ void SimpleSequencer::internalClockTick(){
 // Small static wrapper to keep ISR tiny
 static void internalClockTickWrapper(){ if (SimpleSequencer::instancePtr) SimpleSequencer::instancePtr->internalClockTick(); }
 
+void SimpleSequencer::scheduleKickAdvance(uint32_t nowMicros){
+  kickEarlyPending=false;
+  if(!isRunning || kickMicrotiming==0)return;
+  if(kickEarlyFired&&kickEarlySerial==kickStepSerial+1u)return;
+  uint32_t tickUs=kickClockPeriodMicros;
+  if(!externalMidiClockActive){
+    const float effectiveBpm=fmaxf(1.f,float(bpm)*rateCurrent);
+    tickUs=(uint32_t)(60000000.f/(effectiveBpm*24.f));
+  }
+  if(tickUs<1000u)return;
+  const uint32_t ticksUntil=stepAdvanceRequested?6u:(6u-midiStepTickCounter);
+  const uint32_t stepUs=tickUs*ticksUntil;
+  uint32_t advanceUs=uint32_t(kickMicrotiming)*20000u/127u;
+  if(advanceUs+1000u>=stepUs)advanceUs=stepUs>1000u?stepUs-1000u:0u;
+  if(!advanceUs)return;
+  const uint8_t nextStep=(uint8_t)((currentStep+1u)%NUM_STEPS);
+  const uint8_t pageOffset=nextStep==0?1:0;
+  for(uint8_t ch=0;ch<NUM_CHANNELS;++ch){
+    if(!kickSeedRow(ch)||muted[ch])continue;
+    uint8_t count=numSteps[ch]?numSteps[ch]:1;
+    uint8_t local=(uint8_t)(nextStep%count);
+    uint8_t pages=numPages[ch]?numPages[ch]:1;
+    uint8_t page=(uint8_t)((globalPage+pageOffset)%pages);
+    uint16_t index=uint16_t(page)*NUM_STEPS+local;
+    if(!isStepActive(ch,index))continue;
+    kickEarlyPending=true;
+    kickEarlyChannel=ch;
+    kickEarlyStep=nextStep;
+    kickEarlyPageOffset=pageOffset;
+    kickEarlySerial=kickStepSerial+1u;
+    kickEarlyDueMicros=nowMicros+stepUs-advanceUs;
+    break;
+  }
+}
+
 // Engine runs at 250 us from hardware timer. It processes incoming MIDI bytes,
 // handles external/internal clock state, advances steps when requested, and
 // services scheduled note-offs. This function is intentionally minimal and
@@ -3670,6 +3722,13 @@ void SimpleSequencer::runEngine(){
     if (b == 0xF8){
       externalMidiClockActive = true;
       lastExternalClockMillis = nowMs;
+      if(kickLastClockMicros){
+        uint32_t elapsed=nowMicros-kickLastClockMicros;
+        if(elapsed>=1000u&&elapsed<=300000u)
+          kickClockPeriodMicros=kickClockPeriodMicros
+              ? (kickClockPeriodMicros*3u+elapsed)/4u : elapsed;
+      }
+      kickLastClockMicros=nowMicros;
       if (midiTimerRunning){ midiClockTimer.end(); midiTimerRunning = false; }
       // update timestamp window for BPM calculation
       uint32_t currentMicros = nowMicros;
@@ -3687,7 +3746,10 @@ void SimpleSequencer::runEngine(){
       }
       tickIndex = (tickIndex + 1) % BPM_TICK_WINDOW;
       // Clock is forwarded even while stopped; do not emit stopped ratchets.
-      if(isRunning)internalClockTick();
+      if(isRunning){
+        internalClockTick();
+        if(!stepAdvanceRequested)scheduleKickAdvance(nowMicros);
+      }
     }
     else if (b == 0xFA){
       // MIDI Start
@@ -3699,6 +3761,7 @@ void SimpleSequencer::runEngine(){
       // start playback
       isRunning = true;
       currentStep = 0;
+      kickStepSerial=0;kickEarlyPending=kickEarlyFired=false;kickLastClockMicros=0;
       globalPage = 0;
       // immediately trigger steps at position 0
       if(kickOffbassPlaying<128)midiSendNoteOff(softsynth::CHANNEL,kickOffbassPlaying,0);
@@ -3708,6 +3771,7 @@ void SimpleSequencer::runEngine(){
         bool isActive = isStepActive(ch, playIdx(ch, localStep(ch)));
         if (isActive) triggerChannel(ch);
       }
+      scheduleKickAdvance(nowMicros);
     }
     else if (b == 0xFB){
       // MIDI Continue
@@ -3723,6 +3787,7 @@ void SimpleSequencer::runEngine(){
       lastExternalClockMillis=nowMs;
       if (midiTimerRunning){ midiClockTimer.end(); midiTimerRunning = false; }
       isRunning = false;
+      kickEarlyPending=kickEarlyFired=false;
       // silence any playing notes immediately
       for (uint8_t ch=0; ch<NUM_CHANNELS; ch++){
         if (lastNotePlaying[ch] < 128){ midiSendNoteOff(outputMidiChannel(ch), lastNotePlaying[ch], 0); lastNotePlaying[ch] = 255; }
@@ -3742,6 +3807,13 @@ void SimpleSequencer::runEngine(){
   }
 
   retryMidiNoteOffs();
+
+  if(kickEarlyPending && isRunning && int32_t(nowMicros-kickEarlyDueMicros)>=0){
+    kickEarlyPending=false;
+    triggerChannel(kickEarlyChannel,kickEarlyStep,kickEarlyPageOffset);
+    kickEarlyFired=true;
+    kickEarlySerial=kickStepSerial+1u;
+  }
 
   // 2) Detect loss of external clock and fall back to internal timer if needed
   if (externalMidiClockActive){
@@ -3765,6 +3837,7 @@ void SimpleSequencer::runEngine(){
     stepAdvanceRequested = false;
     if (isRunning){
       currentStep = (currentStep + 1) % NUM_STEPS;
+      ++kickStepSerial;
       // Record/replay of the kick motion lane happens in loop(), so the kick
       // controller's MIDI queue is never touched from this ISR.
       laneStepPending = currentStep;
@@ -3786,7 +3859,9 @@ void SimpleSequencer::runEngine(){
           // event; don't retrigger the voice with the row's note at that edge.
           if(ch==4&&kickOffbassJustTriggered)continue;
           bool isActive = isStepActive(ch, playIdx(ch, localStep(ch)));
-          if (isActive) triggerChannel(ch);
+          const bool alreadyEarly=kickEarlyFired&&kickEarlySerial==kickStepSerial&&
+                                  ch==kickEarlyChannel&&kickSeedRow(ch);
+          if (isActive&&!alreadyEarly) triggerChannel(ch);
         }
         // Pre-send the NEXT step's kick BPF amount. The Daisy smooths the send
         // over roughly 7 ms, so sending it just before the note-on left the
@@ -3798,10 +3873,16 @@ void SimpleSequencer::runEngine(){
             if (isKickChannel(ch)) updateKickFillCC(ch, nextStep);
           }
         }
+        if(kickEarlyFired&&kickEarlySerial==kickStepSerial)kickEarlyFired=false;
+        scheduleKickAdvance(nowMicros);
     }
   }
 
   // Note-offs are now handled in `internalClockTick()` on MIDI ticks.
+
+  // Re-estimate the upcoming kick deadline while tempo/rate is ramping.
+  // The note is still dispatched once, at the computed advance time.
+  if(isRunning&&!kickEarlyFired)scheduleKickAdvance(nowMicros);
 
   // Note-offs are now handled in `internalClockTick()` on MIDI ticks.
   const uint32_t engineCycles=ARM_DWT_CYCCNT-engineStartCycles;
@@ -3809,17 +3890,20 @@ void SimpleSequencer::runEngine(){
   if(engineCycles>150000u)++midiEngineOverruns; // 250 us at 600 MHz
 }
 
-void SimpleSequencer::triggerChannel(uint8_t ch){
+void SimpleSequencer::triggerChannel(uint8_t ch,uint8_t stepOverride,uint8_t pageOffset){
   // 1. THE NORMAL MUTE & FILL BLOCK — per-step values resolve via playIdx()
   if (muted[ch]) return;
-  if(acidTriggerBlockHeld&&synthMachine(ch))return;
+  if(acidTriggerBlockHeld&&synthMachine(ch)&&!isKickChannel(ch))return;
   // A normal row-5 note can take over the mono MIDI-12 voice from a still
   // sounding kick follower; cancel its pending release before retriggering.
   if(ch==4&&kickOffbassPlaying<128){
     midiSendNoteOff(softsynth::CHANNEL,kickOffbassPlaying,0);
     kickOffbassPlaying=255;kickOffbassOffTick=0;
   }
-  uint16_t pIdx = playIdx(ch, currentStep);
+  const uint8_t step=stepOverride==255?(uint8_t)currentStep:stepOverride;
+  const uint8_t pageCount=numPages[ch]?numPages[ch]:1;
+  const uint8_t page=(uint8_t)((globalPage+pageOffset)%pageCount);
+  uint16_t pIdx = uint16_t(page)*NUM_STEPS + (step%NUM_STEPS);
   uint8_t fstate = fillState[ch][pIdx];
   if (fstate == 1 && !fillModeActive) return;
   if (fstate == 2 && fillModeActive) return;
@@ -3829,7 +3913,7 @@ void SimpleSequencer::triggerChannel(uint8_t ch){
   chTrigMs[ch] = millis(); // CV TRIG mode + screen-2 flash follow real triggers
   uint8_t p = pitch[ch][pIdx];
   if (p == 255) p = channelPitch[ch];
-  uint8_t note = (uint8_t)constrain((int)p + notesLaneOffset(ch, NL_PITCH), 0, 127);
+  uint8_t note = (uint8_t)constrain((int)p + notesLaneOffset(ch, NL_PITCH,step), 0, 127);
   if(kickSeed){
     applyKickProgression(note);
     if(kickPresetInitialized){
@@ -3851,7 +3935,7 @@ void SimpleSequencer::triggerChannel(uint8_t ch){
       vel = (uint8_t)constrain((int)vel + bakedVelOffset[ch][pIdx], 0, 127);
     }
   }
-  vel = (uint8_t)constrain((int)vel + notesLaneOffset(ch, NL_VELOCITY), 0, 127);
+  vel = (uint8_t)constrain((int)vel + notesLaneOffset(ch, NL_VELOCITY,step), 0, 127);
   // Accent-all (Function + Page) forces max velocity on the active channel.
   if (accentAllHold && ch == selectedChannel) vel = 127;
   // Preserve the established per-step tail-tune source, but carry it in the
@@ -3895,10 +3979,10 @@ void SimpleSequencer::triggerChannel(uint8_t ch){
 
   // Safety net only: the value for this step was already pre-sent a step
   // early (see the step-advance), so this normally dedupes to nothing.
-  if (isKickChannel(ch)) updateKickFillCC(ch, currentStep);
+  if (isKickChannel(ch)) updateKickFillCC(ch, step);
   // Per-hit kick shape: the Daisy latches these at its next note-on, so they
   // go out just ahead of it. Queued from the ISR the same way as CC47.
-  if (isKickChannel(ch)) updateKickShapeCC(ch);
+  if (isKickChannel(ch)) updateKickShapeCC(ch, step);
 
   // 2. THE MONOSYNTH LEGATO MAGIC — route to per-channel MIDI Out
   static bool prevSlide[NUM_CHANNELS] = {false};
@@ -3934,8 +4018,8 @@ void SimpleSequencer::triggerChannel(uint8_t ch){
   // real kick trigger made it through mute/fill/step gating. MIDI 12 follows
   // this settled tail pitch one octave up two sixteenths later.
   if(isKickChannel(ch) && outputMidiChannel(ch)==softsynth::KICK_CHANNEL &&
-     (currentStep&3u)==0u && !fillModeActive){
-    const uint8_t slot=currentStep>>2;
+     (step&3u)==0u && !fillModeActive){
+    const uint8_t slot=step>>2;
     if(slot<4){
       const float tune=tailTune<=64 ? (float(tailTune)-64.f)/64.f
                                    : (float(tailTune)-64.f)/63.f;
@@ -3963,14 +4047,14 @@ void SimpleSequencer::triggerChannel(uint8_t ch){
     // TAIL MOD instead, so the note length is simply a fixed 1/16.
     lenIdx = NOTE_LEN_DEFAULT_IDX;
   } else {
-    int shifted = (int)lenIdx + notesLaneOffset(ch, NL_GATE);
+    int shifted = (int)lenIdx + notesLaneOffset(ch, NL_GATE,step);
     lenIdx = (uint8_t)constrain(shifted, 0, (int)NOTE_LEN_COUNT - 1);
   }
 
   uint8_t rIdx = stepRatchet[ch][pIdx];
   // Merge machine-driven ratchets (e.g., kick fill notes) with user P-Locks
   if (trigMachine[ch] != TM_OFF){
-    uint8_t mr = machineRatchet[ch][currentStep];
+    uint8_t mr = machineRatchet[ch][step];
     if (mr > rIdx) rIdx = mr;
   }
   if (rIdx > 0) {
@@ -5491,7 +5575,7 @@ void SimpleSequencer::drawSynthFxView(){
   }
   for(uint8_t i=0;i<6;++i){
     int x=2+(i%3)*43,y=i<3?15:39;
-    display.setCursor(x,y);display.print(i==0&&audioMachine[selectedChannel]==AM_ACID?"DEPTH":i==1&&synthMackie[selectedChannel]?"MACK":labels[i]);
+    display.setCursor(x,y);display.print(i==0&&audioMachine[selectedChannel]==AM_ACID?"DEPTH":i==1?(synthDistModel[selectedChannel]?"RAT":"OFF"):labels[i]);
     display.setCursor(x,y+9);display.print(synthFx[selectedChannel][i]);
     display.drawRect(x,y+18,36,4,SH110X_WHITE);
     display.fillRect(x+1,y+19,(synthFx[selectedChannel][i]*34)/127,2,SH110X_WHITE);
@@ -5849,9 +5933,10 @@ void SimpleSequencer::serviceKickPadOverrides(){
 
   // Step 8: the selected Mackie/Tube amount flips while held: up to maximum
   // when it is below halfway, down to clean when it is at halfway or above.
-  const bool tube=ks.selectedCharacterModel;
-  const uint8_t cc=tube?49:48;
-  const uint8_t user=kickPerformance.parameterValue(tube?KickPerformance::TUBE:KickPerformance::MACKIE);
+  const uint8_t model=ks.selectedCharacterModel;
+  const uint8_t cc=model==1?49:model==2?73:48;
+  const KickPerformance::Parameter param=model==1?KickPerformance::TUBE:model==2?KickPerformance::RAT:KickPerformance::MACKIE;
+  const uint8_t user=kickPerformance.parameterValue(param);
   if(kickPadDriveHeld){
     // A knob turn (sent by KickPerformance) or a model switch while held
     // overrides the flip, so re-apply it.
@@ -5896,7 +5981,7 @@ void SimpleSequencer::drawKickPadOverlay(uint32_t now){
   struct PadText{const char* name; const char* what;};
   static const PadText PADS[16]={
     {"MUTE","new hits muted"},        {"RANDOM HPF","140-800 Hz per hold"},
-    {"PITCH +1","up one semitone"},   {"DECAY 40MS","short decay, new hits"},
+    {"PITCH +1","up one semitone"},   {"DECAY x0.5","configured decay shortened"},
     {"",""},                          {"REVERSE","kicks play reversed"},
     {"RANDOM CUE","new cue rolled"},  {"DRIVE","distortion flips"},
     {"",""},                          {"",""},
@@ -5955,11 +6040,13 @@ void SimpleSequencer::drawKickPadOverlay(uint32_t now){
       snprintf(line,sizeof(line),"%s",held?"from the next kick":"back to your setting");
       break;
     case 8:{
-      const bool tube=kickPerformance.state().selectedCharacterModel;
-      const uint8_t user=kickPerformance.parameterValue(tube?KickPerformance::TUBE:KickPerformance::MACKIE);
+      const uint8_t model=kickPerformance.state().selectedCharacterModel;
+      const KickPerformance::Parameter param=model==1?KickPerformance::TUBE:model==2?KickPerformance::RAT:KickPerformance::MACKIE;
+      const uint8_t user=kickPerformance.parameterValue(param);
       const unsigned from=(unsigned)(user*100u/127u), to=user>=64?0u:100u;
-      if(held)snprintf(line,sizeof(line),"%s %u%% > %u%%",tube?"TUBE":"MACKIE",from,to);
-      else snprintf(line,sizeof(line),"%s back to %u%%",tube?"TUBE":"MACKIE",from);
+      const char* name=model==1?"TUBE":model==2?"RAT":"MACKIE";
+      if(held)snprintf(line,sizeof(line),"%s %u%% > %u%%",name,from,to);
+      else snprintf(line,sizeof(line),"%s back to %u%%",name,from);
       break;}
     case 13:
       snprintf(line,sizeof(line),"%s",held?"starts on next kick":"fades on next kick");
@@ -6121,7 +6208,7 @@ void SimpleSequencer::drawOverview(){
     uint8_t focus=lastTouchedPot>=0?uint8_t(lastTouchedPot):0;
     uint8_t value=synthFx[ch][focus];
     display2.setTextSize(1);display2.setCursor(2,1);
-    display2.print(focus==0&&audioMachine[ch]==AM_ACID?"DUAL INVERTED BPF":focus==1&&synthMackie[ch]?"MACKIE SEND":names[focus]);
+    display2.print(focus==0&&audioMachine[ch]==AM_ACID?"DUAL INVERTED BPF":focus==1&&synthDistModel[ch]?"RAT DISTORTION":names[focus]);
     display2.setTextSize(2);display2.setCursor(2,14);display2.print(value);
     display2.setTextSize(1);display2.setCursor(2,53);
     if(focus==0&&audioMachine[ch]==AM_ACID){
@@ -6176,7 +6263,7 @@ void SimpleSequencer::drawOverview(){
       display2.print(skitterEnabled[ch]?"SK ON ":"SK OFF ");
       display2.print(softsynth::SKITTER_TIMING[skitterTiming[ch]]);
       display2.print(" FN");
-    }else if(focus==1){display2.print("CLICK: ");display2.print(synthMackie[ch]?"MACKIE":"TUBE");}
+    }else if(focus==1){display2.print("CLICK: ");display2.print(synthDistModel[ch]?"RAT ON":"RAT OFF");}
     else if(h){display2.print(focus==4?"CLICK: OFF/4/8":focus==3?"FN: BAND MIX":focus==5?"FN: TRIM":"DCO > ENSEMBLE");}
     else if(sc){
       if(focus==2){display2.print("CLICK: ");display2.print(softsynth::SCREECH_STYLES[screechStyle[ch]]);}
@@ -6800,7 +6887,7 @@ void SimpleSequencer::updateKickFillCC(uint8_t ch, uint8_t step){
 }
 
 bool SimpleSequencer::isKickChannel(uint8_t ch) const {
-  return ch < NUM_CHANNELS && trigMachine[ch] == TM_KICK && !synthMachine(ch);
+  return ch < NUM_CHANNELS && trigMachine[ch] == TM_KICK;
 }
 
 bool SimpleSequencer::kickSeedRow(uint8_t ch) const {
@@ -6810,9 +6897,9 @@ bool SimpleSequencer::kickSeedRow(uint8_t ch) const {
 // CC78 SWEEP TIME, CC79 TMOD and CC64 WAVE for the hit about to fire. SWEEP TIME follows
 // its notes lane (pot 3 recorded under Function), so it can move per step.
 // ISR-safe for the same reason updateKickFillCC is.
-void SimpleSequencer::updateKickShapeCC(uint8_t ch){
+void SimpleSequencer::updateKickShapeCC(uint8_t ch,uint8_t stepOverride){
   int sweepBase = (ch == kickRow && kickSweepSel < 128) ? (int)kickSweepSel : (int)kickSweepTime[ch];
-  uint8_t knob = (uint8_t)constrain(sweepBase + notesLaneOffset(ch, NL_GATE), 0, 127);
+  uint8_t knob = (uint8_t)constrain(sweepBase + notesLaneOffset(ch, NL_GATE,stepOverride), 0, 127);
   uint8_t sweep = kickdaisy::sweepTimeCC(knob);
   if (sweep != fillCCLastSent[1]){ fillCCLastSent[1] = sweep; queueFillCC(1, sweep); }
   uint8_t curve = kickTailMod[ch] & 0x7F;
@@ -6846,6 +6933,7 @@ void SimpleSequencer::flushFillCC(){
 
 bool SimpleSequencer::sendPerformanceCC(void* context,uint8_t cc,uint8_t value){
   auto* self=static_cast<SimpleSequencer*>(context);
+  if(cc==74){self->kickMicrotiming=value;return true;}
   if(cc==42)self->kickPerformance.syncParameterValue(KickPerformance::TAIL,value);
   if(cc==36)self->kickPerformance.syncParameterValue(KickPerformance::REVERB,value);
   if(cc==108){

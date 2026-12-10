@@ -74,7 +74,7 @@ class SimpleSequencer {
     uint8_t fillCCLastSent[FILL_CC_COUNT] = {255, 255, 255, 255, 255};
     void queueFillCC(uint8_t slot, uint8_t value);
     void updateKickFillCC(uint8_t ch, uint8_t step);
-    void updateKickShapeCC(uint8_t ch);
+    void updateKickShapeCC(uint8_t ch, uint8_t stepOverride=255);
     void flushFillCC();
     bool steps[NUM_CHANNELS][TOTAL_STEPS];
     bool pendingToggle[NUM_STEPS]; // tracks pending toggle state for each step (p-lock override)
@@ -262,7 +262,7 @@ class SimpleSequencer {
     uint8_t hooverParam[NUM_CHANNELS][6];
     uint8_t screechParam[NUM_CHANNELS][6]={},screechLevel[NUM_CHANNELS]={},screechStyle[NUM_CHANNELS]={};
     uint8_t synthFx[NUM_CHANNELS][6]={}; // BPF, tube, HPF, delay, reverb, erosion
-    bool synthMackie[NUM_CHANNELS]={};
+    uint8_t synthDistModel[NUM_CHANNELS]={}; // 0=off, 1=RAT (Acid Seed)
     uint8_t acidCompAmount[NUM_CHANNELS]={};
     bool acidCompEnabled[NUM_CHANNELS]={};
     uint8_t acidOutputLevel[NUM_CHANNELS];
@@ -276,8 +276,10 @@ class SimpleSequencer {
     bool synthMachine(uint8_t ch) const { return ch<NUM_CHANNELS && audioMachine[ch]!=AM_NONE; }
     uint8_t outputMidiChannel(uint8_t ch) const {
       if(ch>=NUM_CHANNELS)return 0;
-      // Every row sends on the channel picked with Channel + pot 1. Rows 4/5
-      // default to the Kick Seed (MIDI 15) and Acid lane (MIDI 12).
+      // A Kick trigger pattern always stays on the Kick Seed channel. Selecting
+      // an Acid voice on the same row must not steal its pattern's MIDI route.
+      if(trigMachine[ch]==TM_KICK)return softsynth::KICK_CHANNEL;
+      // Otherwise, an enabled Open303 voice uses its assigned synth channel.
       return synthMachine(ch)?(synthMidiChannel[ch]&15):(midiChannel[ch]&15);
     }
     bool synthMidiChannelInUse(uint8_t midiCh,uint8_t except) const;
@@ -312,6 +314,12 @@ class SimpleSequencer {
     // --- TICK-BASED NOTE LENGTH ENGINE ---
     uint32_t noteOffTick[NUM_CHANNELS];
     uint32_t absoluteTickCounter = 0;
+    uint8_t kickMicrotiming = 0; // 0..127 advances kick by 0..20 ms
+    uint32_t kickStepSerial = 0, kickEarlySerial = 0;
+    uint32_t kickEarlyDueMicros = 0, kickClockPeriodMicros = 0;
+    uint32_t kickLastClockMicros = 0;
+    uint8_t kickEarlyStep = 0, kickEarlyChannel = 255, kickEarlyPageOffset = 0;
+    bool kickEarlyPending = false, kickEarlyFired = false;
     // --- FILL / PERFORMANCE MODES ---
     bool fillModeActive = false; // live hold modifier (CHANNEL_BTN_PIN)
     // per-step Fill memory: 0 = normal, 1 = fill (plays only when Fill held), 2 = anti-fill (never plays)
@@ -463,6 +471,7 @@ class SimpleSequencer {
     KickPerformance::ControllerState snapKickPerf;
     KickPerformance::FxState snapKickFx;
     uint8_t snapKickBitcrush = 0, snapKickPitch=64;
+    uint8_t snapKickRat=0;
     uint8_t snapKickErosion=0,snapKickErosionFreq=64;
     KickMixer::SavedState snapKickMix;
     uint8_t snapKind = 0; // 0 none, 1 notes channel, 2 kick CC, 3 kick mix
@@ -509,7 +518,7 @@ class SimpleSequencer {
     uint8_t notesRecordSlot[NUM_STEPS];
     int8_t notesLaneParamForPot(uint8_t pot);
     uint8_t notesLaneValue(uint8_t ch, uint8_t param) const;
-    int notesLaneOffset(uint8_t ch, uint8_t param) const;
+    int notesLaneOffset(uint8_t ch, uint8_t param, uint8_t stepOverride=255) const;
     // Random velocity and slide are generated once per pattern and held, the
     // way the trigger machines bake their placements, rather than re-rolled
     // on every note. Offsets rather than absolutes, so moving the channel
@@ -561,7 +570,8 @@ class SimpleSequencer {
     void randomizeEuclidMelody(uint8_t ch);
     void readEncoders();
     void shiftEuclidNotes(uint8_t ch, int steps);
-    void triggerChannel(uint8_t ch);
+    void scheduleKickAdvance(uint32_t nowMicros);
+    void triggerChannel(uint8_t ch, uint8_t stepOverride=255, uint8_t pageOffset=0);
     void clearTrack(uint8_t ch);
     // --- CONTEXTUAL POT INPUT HANDLERS ---
     void onPotButtonPress(uint8_t pot);
@@ -611,7 +621,7 @@ class SimpleSequencer {
       KickMixer::SavedState savedKickMixer;
       // v1.3.0 (v14). Appended after the v12/v13 kick block for the same
       // reason: every older offset is unchanged, so a v13 image still loads.
-      uint8_t savedV14Reserved[3];   // v14/v15: Function + K3's fine state
+      uint8_t savedV14Reserved[3];   // v14/v15 reserve; bytes 0/1 store RAT/microtiming
       uint8_t savedKickSweepTime[NUM_CHANNELS];
       uint8_t savedKickTailMod[NUM_CHANNELS];
       // v15: TAIL MOD became a 0..127 wobble intensity and WAVE was added.

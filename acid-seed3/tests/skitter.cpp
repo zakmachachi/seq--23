@@ -25,13 +25,13 @@ int main(){
     assert(maxDelta<.025f);
     // A full modulation cycle closes exactly, and differs from plain triangle.
     assert(Skitter::Hold(0)==Skitter::Hold(1));assert(Skitter::Hold(.25f)>.5f);
-    Engine e;e.Midi(0xbd);e.Midi(softsynth::SKITTER);e.Midi(2);assert(e.skitter.mode==2);
+    Engine e;e.Midi(0xbb);e.Midi(softsynth::SKITTER);e.Midi(2);assert(e.skitter.mode==2);
     for(unsigned selection: {0u,127u,64u}){
-        e.Midi(0xbd);e.Midi(119);e.Midi(selection);assert(e.skitter.mode==2);
+        e.Midi(0xbb);e.Midi(119);e.Midi(selection);assert(e.skitter.mode==2);
     }
     // FX remain downstream: a stored echo survives a zero dry input.
     SynthFx fx;Clock c;c.haveTick=true;c.periodSamples=800;fx.target[3]=fx.amount[3]=1;
-    float echo=0;for(unsigned i=0;i<=28800;++i)echo=fx.Process(i==0?1.f:0.f,110,c);
+    float echo=0;for(unsigned i=0;i<=28800;++i)echo=fx.Process(i==0?1.f:0.f,110,c,i,true);
     assert(echo>.1f);
     printf("Skitter: all four timings repeat across cycles, bounded gains, max adjacent gain change %.6f, exact bypass, shared routing and downstream delay passed\n",maxDelta);
 }

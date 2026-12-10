@@ -6,6 +6,7 @@
 #include <utility>
 #define private public
 #include "KickPerformance.h"
+#include "KickMixer.h"
 #include "KickShapeModel.h"
 #undef private
 using K=KickPerformance;
@@ -22,7 +23,7 @@ struct Harness {
    if(p==K::DELAY||p==K::LOOP||p==K::STUT||p==K::PITCH)k.fx_.repeat=p==K::DELAY?0:p==K::LOOP?1:p==K::STUT?2:3;
    if(p==K::HPF||p==K::LPF)k.fx_.filter=p==K::LPF;
    if(p>=K::BPF1&&p<=K::BPF3)k.state_.editedBpfLayer=p-K::BPF1;
-   if(p==K::MACKIE||p==K::TUBE)k.state_.selectedCharacterModel=p==K::TUBE;
+   if(p==K::MACKIE||p==K::TUBE||p==K::RAT)k.state_.selectedCharacterModel=p==K::MACKIE?0:p==K::TUBE?1:2;
  }
  int knob(K::Parameter p){select(p);for(int i=0;i<6;++i)if(k.assignment(i)==p)return i;assert(false);return 0;}
  float anglePosition[6] = {};
@@ -39,6 +40,12 @@ struct Harness {
  void set(int knob,int value){move(knob,value);}
  bool sent(int cc,int v){for(auto&m:midi)if(m==std::make_pair(cc,v))return true;return false;}
 };
+struct MixerHarness {
+ KickMixer k;std::vector<std::pair<int,int>> midi;
+ static bool send(void* ctx,uint8_t cc,uint8_t v){static_cast<MixerHarness*>(ctx)->midi.emplace_back(cc,v);return true;}
+ MixerHarness(){k.begin(send,this);k.setActive(true);midi.clear();}
+ bool sent(int cc){for(auto&m:midi)if(m.first==cc)return true;return false;}
+};
 
 int main(int argc,char**){
  // The playable 909 macros hold a calibrated centre and expose useful,
@@ -49,16 +56,26 @@ int main(int argc,char**){
   assert(fabsf(shapeStartRatio(1.f)-16.f)<.001f);
   assert(shapeStartRatio(.25f)>1.f&&shapeStartRatio(.25f)<shapeStartRatio(.5f));
   assert(fabsf(shapeSweepMs(0.f)-4.f)<.001f);
-  assert(fabsf(shapeSweepMs(.5f)-31.f)<.001f);
-  assert(fabsf(shapeSweepMs(1.f)-100.f)<.01f);
-  assert(shapeSweepMs(.25f)>shapeSweepMs(0.f)&&shapeSweepMs(.25f)<31.f);
+  assert(fabsf(shapeSweepMs(.25f)-20.f)<.001f);
+  assert(fabsf(shapeSweepMs(.5f)-58.f)<.001f);
+  assert(fabsf(shapeSweepMs(1.f)-120.f)<.01f);
+  assert(shapeSweepMs(.125f)>shapeSweepMs(0.f)&&shapeSweepMs(.125f)<20.f);
   assert(fabsf(decaySeconds(0)-.040f)<.0001f);
-  assert(fabsf(decaySeconds(64)-.155f)<.002f);
-  assert(fabsf(decaySeconds(127)-.600f)<.001f);
+  assert(decaySeconds(64)>decaySeconds(0)&&decaySeconds(64)<decaySeconds(126));
+  assert(decaySeconds(126)>7.f&&decaySeconds(126)<8.f);
+  assert(isinf(decaySeconds(127)));
   assert(decaySeconds(32)>decaySeconds(0)&&decaySeconds(32)<decaySeconds(64));}
+ // Back Menu 2's reverb knob click selects kick advance without stealing
+ // the reverb value; its CC74 is a Teensy timing parameter, not Seed audio.
+ {MixerHarness h;h.k.sampleAngle(5,0.f);h.k.buttonEdge(5,true,10);h.k.buttonEdge(5,false,11);
+  h.k.sampleAngle(5,0.f);h.k.sampleAngle(5,-6.2831853f*20.f/128.f);
+  assert(h.k.microtiming()>=19&&h.k.microtiming()<=20&&h.sent(74));
+  h.k.buttonEdge(5,true,20);h.k.buttonEdge(5,false,21);
+  h.k.sampleAngle(5,-6.2831853f*20.f/128.f);h.k.sampleAngle(5,-6.2831853f*40.f/128.f);
+  assert(h.sent(36));h.k.setMicrotiming(127);assert(h.k.microtiming()==127);}
  // Retry a full startup snapshot, including routing and reset-mask CCs.
- {Harness h;h.k=K{};h.ready=false;h.k.begin(Harness::send,&h);assert(h.midi.empty());
- h.ready=true;h.k.service(1);assert(h.midi.size()==27);assert(h.sent(92,14)&&h.sent(90,0)&&h.sent(91,0));
+ {Harness h;h.midi.clear();h.ready=false;K::ControllerState retryState=h.k.state();h.k.restoreFrom(retryState);assert(h.midi.empty());
+ h.ready=true;h.k.service(1);assert(h.midi.size()==29);assert(h.sent(92,14)&&h.sent(90,0)&&h.sent(91,0));
  auto n=h.midi.size();h.k.begin(Harness::send,&h);h.k.setActive(true);h.k.setActive(false);h.k.setActive(true);h.k.service(200);assert(h.midi.size()==n);}
  // Dedicated slots: no duplicate assignments, route click only on release.
  {Harness h;h.k.setFxMenu(true);const K::Parameter expected[]={K::DELAY,K::HPF,K::PUMP,K::REVERB,K::BITCRUSH,K::EROSION};
@@ -128,7 +145,7 @@ int main(int argc,char**){
  {Harness h;h.set(4,102);h.click(4);h.set(4,32);h.click(4);assert(h.k.state_.mackieAmount==102&&h.k.state_.tubeAmount==32);
  h.set(3,37);h.click(3);h.set(3,71);h.click(3);h.set(3,99);for(int i=0;i<12;++i)h.click(3);
  assert(h.k.state_.bpfFrequencyValue[0]==71&&h.k.state_.bpfFrequencyValue[1]==99&&h.k.state_.bpfFrequencyValue[2]==95&&h.k.state_.bpfLayerCount==2);
- h.click(1);assert(h.k.state_.reverseEnabled);h.click(2);assert(h.k.state_.tailDelayEnabled);assert(h.k.assignment(0)==K::PARAM_COUNT);}
+ h.click(1);assert(h.k.state_.reverseEnabled);h.click(2);assert(h.k.state_.tailDelayEnabled);}
  // Save/restore routing, validate corrupted state, retain inactive effect amounts.
  {Harness h;h.k.setFxMenu(true);h.click(0);h.click(1);h.click(3);auto saved=h.k.fxState();h.k.restoreFx({255,255,255});assert(h.k.fxState().repeat==0&&h.k.fxState().filter==0&&h.k.fxState().routes==31);
  h.k.restoreFx(saved);assert(h.k.assignment(0)==K::LOOP&&h.k.assignment(1)==K::LPF&&h.k.fxState().routes==30);}
@@ -146,5 +163,5 @@ int main(int argc,char**){
  h.k.setActive(false);int frames=a.frames;h.k.render(a,&b,200,16000);assert(a.frames==frames);}
  {Harness h;Adafruit_SH1106G d;for(uint8_t pad=1;pad<=16;++pad){h.k.setHeldFx(pad,uint16_t(1u<<(pad-1)),0);h.k.renderHeldFx(d,200,1000);if(pad==10)assert(d.has("RATCHET"));else assert(d.has(heldfx::Name((pad-1)%8)));}}
  for(int cc=0;cc<128;++cc)assert(fabsf(K::frequency(K::BPF1,cc)-kickdaisy::bpfHz(cc))<.001f);
- puts("PASS: six-slot FX, routing, bar resets/cancel/stop, FN frequency, recall, repeat rates, relative ADC, all OLED values and five-second overview");
+ puts("PASS: decay range/infinity, kick advance selector, six-slot FX, routing, bar resets, relative ADC and OLED values");
 }

@@ -81,7 +81,6 @@ This builds the firmware and then flashes it. An `Error during download get_stat
 Put the second Seed into DFU mode the same way, then run:
 
 ```bash
-make -C acid-seed3
 make -C acid-seed3 program-dfu
 ```
 
@@ -97,7 +96,7 @@ Teensy MIDI OUT is pin 20 (Serial5 TX), through a standard MIDI driver circuit. 
 
 **A new kick engine and performance pads, plus a round of fixes that make them usable.** Flash both the Teensy and the Daisy: the boards talk a new protocol, and old firmware on either side gives wrong pitches and dead kick controls.
 
-**A new kick engine.** The kick is one oscillator, modelled on a 909, with a fixed 60 ms body and a DECAY from 40 ms to 2.4 s after it. Before every hit the Teensy sends the kick's pitch, decay, shape, sweep and tail tune together, so a hit never starts with half-old, half-new settings. Any track with the KICK machine on MIDI channel 15 plays it.
+**A new kick engine.** The kick is one 909-inspired oscillator with a 0–20 ms tok, 20–100 ms harmonic punch and an independently decaying tail. DECAY reaches 16 beats and its maximum holds indefinitely until DECAY is lowered. Before every hit the Teensy sends the kick's pitch, decay, shape, sweep and tail tune together, so a hit never starts with half-old, half-new settings. Any track with the KICK machine on MIDI channel 15 plays it.
 
 | Page | Knob 1 | Knob 2 | Knob 3 | Knob 4 | Knob 5 | Knob 6 |
 |---|---|---|---|---|---|---|
@@ -226,7 +225,7 @@ Saved patches from v1.3.0 load as before; the new effects start switched off.
 - Gate is gone for the kick: the Daisy never used it
 - Screen 2 shows the kick's waveform as a scope: the sweep's tight cycles at the front opening out onto the body. While a hit plays, a cursor runs across it in real time
 
-**Tail delay separates the punch from the bass.** The front of the kick plays as normal; with tail delay on, the tail, clean and distorted together, is held down and comes back in at the tail delay time, while it keeps running underneath. **DECAY** now runs from 45 ms to 2.4 s; there is no infinite setting any more.
+**Tail delay separates the punch from the bass.** The front of the kick plays as normal; with tail delay on, the tail, clean and distorted together, is held down and comes back in at the tail delay time, while it keeps running underneath. Back Menu 2 sets the punch end from 40–100 ms and the Reverb knob click selects a kick advance of up to 20 ms.
 
 **One distortion dial.** On the mix page, **DIST** (pot 2) sets the Mackie and Tube levels together.
 

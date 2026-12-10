@@ -30,10 +30,14 @@ public:
   uint8_t belly() const { return 64; }
   uint8_t punch() const { return 127; }
   uint8_t sub() const { return 0; }
+  uint8_t microtiming() const { return microtiming_; }
+  void setMicrotiming(uint8_t value);
 private:
   SendCC send_ = nullptr;
   void* context_ = nullptr;
   uint8_t value_[CONTROL_COUNT] = {64,64,64,64,64,0};
+  uint8_t microtiming_ = 0;
+  bool microtimingSelected_ = false;
   bool compressorEnabled_ = false;
   bool cutoffEnabled_ = false;
   bool active_ = false, dirty_ = true, rendered_ = false;

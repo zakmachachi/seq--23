@@ -7,10 +7,10 @@
 // Controller state, physical input, focus and outgoing MIDI have separate owners.
 class KickPerformance {
 public:
-  static constexpr uint8_t CC_SLOTS = 28; // one per entry of CC[] in the .cpp
+  static constexpr uint8_t CC_SLOTS = 29; // one per entry of CC[] in the .cpp
   enum Parameter : uint8_t {
     STUT, LOOP, DELAY, HPF, LPF, PUMP, REVERB, DECAY, TAIL,
-    BPF1, BPF2, BPF3, MACKIE, TUBE, SHAPE, BITCRUSH, EROSION, EROSION_FREQ, PITCH, SWEEP, PARAM_COUNT
+    BPF1, BPF2, BPF3, MACKIE, TUBE, SHAPE, BITCRUSH, EROSION, EROSION_FREQ, PITCH, SWEEP, RAT, PARAM_COUNT
   };
   struct RepeatState {
     uint8_t position = 0;
@@ -29,7 +29,7 @@ public:
     uint8_t bpfLayerCount = 0, editedBpfLayer = 0;
     uint8_t bpfFrequencyValue[3] = {35,65,95};
     uint8_t mackieAmount = 0, tubeAmount = 0;
-    bool selectedCharacterModel = false;
+    uint8_t selectedCharacterModel = 0; // 0=Mackie, 1=Tube, 2=RAT
     uint8_t kickShape = 64;
     bool pumpEnabled = false;
   };
@@ -118,6 +118,7 @@ private:
   uint8_t standaloneSweepTime_=64;
   uint8_t* sweepTime_=&standaloneSweepTime_;
   uint8_t bitcrush_ = 0; // saved separately to preserve legacy EEPROM offsets
+  uint8_t ratAmount_ = 0; // stored in the existing reserved EEPROM byte
   PhysicalPot physical_[6];
   ButtonState buttons_[6];
   FocusState focus_;

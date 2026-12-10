@@ -15,15 +15,15 @@ extern "C" void AcidMidiRxIrq(){
     while(USART3->ISR & USART_ISR_RXNE_RXFNE)midi_rx.Push(uint8_t(USART3->RDR));
 }
 static void AudioCallback(AudioHandle::InputBuffer,AudioHandle::OutputBuffer out,size_t n){
-    // Audio callback is the sole voice/control owner. IRQ only queues bytes.
-    // Eight bytes per 16-frame callback still exceeds full MIDI wire rate
-    // by >7x, while bounding expensive note/CC work in the audio IRQ.
-    uint16_t b;unsigned budget=8;
-    while(budget--&&midi_rx.Pop(b)){if(b & MidiRxQueue::GAP)engine.Discontinuity();engine.Midi(uint8_t(b));}
+    // Drain the complete queued MIDI burst before rendering. The UART IRQ is
+    // the only producer; this short parser is the only consumer.
+    uint16_t b;
+    while(midi_rx.Pop(b)){if(b & MidiRxQueue::GAP)engine.Discontinuity();engine.Midi(uint8_t(b));}
     for(size_t i=0;i<n;++i)engine.TickOutput(out[0][i],out[1][i]);
 }
 int main(){
     hw.Configure();hw.Init();
+    engine.Init(); // SDRAM is ready before the shared Open303 tables are built.
     FPU->FPDSCR |= (1UL<<24); // Also applies to fresh interrupt FP contexts.
     __set_FPSCR(__get_FPSCR() | (1UL<<24)); // Flush subnormal filter tails to zero.
     __HAL_RCC_GPIOC_CLK_ENABLE();__HAL_RCC_USART3_CLK_ENABLE();
@@ -42,5 +42,9 @@ int main(){
     HAL_NVIC_EnableIRQ(USART3_IRQn);
     hw.SetAudioSampleRate(SaiHandle::Config::SampleRate::SAI_48KHZ);
     hw.SetAudioBlockSize(16);hw.StartAudio(AudioCallback);
+    // Give the UART receive IRQ precedence over the audio render callback so
+    // MIDI bytes are queued even if a voice sample takes longer than expected.
+    HAL_NVIC_SetPriority(DMA1_Stream0_IRQn,1,0);
+    HAL_NVIC_SetPriority(DMA1_Stream1_IRQn,1,0);
     while(1)System::Delay(10);
 }

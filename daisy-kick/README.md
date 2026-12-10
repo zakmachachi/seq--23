@@ -51,19 +51,23 @@ upload; this latest revision has not been uploaded. See [validation and screen p
 one Seed-owned oscillator; fixed MIDI note 60 is only the trigger edge. The
 Seed snapshots pitch, decay, shape, sweep and tail tune together before audio
 generation. SHAPE is a pitch-depth macro (zero to +48 semitones;
-finer near the bass end, with the 909 reference at centre). SWEEP is 4–120 ms
+finer near the bass end, with the 909 reference at centre). It also adds a
+zero-mean, phase-locked second/third-harmonic hammer from 20–100 ms, leaving
+the clean sub and later tail level unchanged. SWEEP is 4–120 ms
 (58 ms at centre), with finer travel around the useful 50–65 ms region.
-DECAY controls the amplitude fall after a fixed 60 ms body plateau. TUNE/velocity
+The body stays at full level through the 100 ms punch. DECAY controls the
+amplitude fall after that; CC126 is a tempo-relative 16-beat decay and CC127
+holds indefinitely. Lowering DECAY releases smoothly from the current envelope.
+TUNE/velocity
 sets a deterministic ±12-semitone tail movement; TMOD sets its reset-per-hit
 triangle rate. HARM leaves the existing sine/body untouched at zero and adds
 phase-locked 2nd, 3rd and 5th partials toward a harder, parabolic drum-machine
 character. The partials fade smoothly before Nyquist; no detuned voices are used.
-Retriggers crossfade from the prior voice over 5 ms while the new oscillator
-still resets phase on every hit.
+On retrigger, the old tail fades over 2 ms before the new transient rises.
 
 EXT IN1 is disabled in software at the input multiply, so a floating or
 unplugged input contributes no ADC noise. Function + Menu 2 on KICK maps one
-control to each knob: tail-gate start (0–200 ms, centre about 130 ms), Acid
+control to each knob: tail-gate start (40–100 ms), Acid
 clock division, tanh compressor amount (K3 press toggles its clean
 level-matched bypass), kick gain (−15 to +21 dB), cutoff fade (K5 press
 enables 2–60 ms; off restores the existing 3 ms edge), and internal reverb.
@@ -75,15 +79,22 @@ all three centre frequencies, active or stored. The Mackie path restores the
 older body/presence shaping and dual-stage overload, with each nonlinear stage
 oversampled and the 48-sample wet latency matched by the clean path. The dry
 return remains in the blend, which tops out at 65% to preserve body and
-headroom. The tail gate starts at the adjustable back-menu time (about 130 ms
-at default), cuts to zero over 3 ms, holds for the selected gap, then reopens
-over 3 ms. Reverb follows it and can ring through. Reverse switches at a MIDI
+headroom. The tail gate starts at the adjustable back-menu time, cuts to zero
+over 3 ms, holds for the selected gap, then reopens over 3 ms. The output pump
+ducks for about 90 ms (80 ms hold and an 8 ms return) so bass returns directly
+behind the punch. The Kick Back Menu 2 Reverb knob click selects the 0–20 ms
+kick advance; turning edits advance, clicking again returns to Reverb. Reverb
+follows the tail gate and can ring through. Reverse switches at a MIDI
 kick edge, and held sequencer pads 1/9 restore random BPF and the clocked
 eighth-note kick loop. There is no standalone HPF/LPF or separate sub
 oscillator in this phase.
 The maximum tested internal output peak was 0.907 full scale; the model stays
 below clipping across the tested sweep and BPF-centre grid. See
 [the 909 and hardcore reference comparison](analysis/raw_909/README.md).
+
+Matched before/after renders, waveform, 1 ms envelope and punch-region spectra
+are in [`analysis/task2/`](analysis/task2/). The spectra measure rendered kick
+content, not a calibrated circuit frequency response.
 
 The following notes describe earlier multi-lane revisions and are retained
 as history; they do not describe the current raw-character callback.

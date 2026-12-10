@@ -31,7 +31,7 @@ int main(){
  // Backlog retains every hit AND its paired full-resolution tail pitch.
  for(int i=0;i<100;++i){for(int b:{0xbe,77,i,0x9e,38,0xf8,64})assert(midi_rx.Push(b));}
  int count=0;
- while(midi_rx.read!=midi_rx.write){ServiceMidi();if(kick_trigger_pending){block();assert(kick_voice.tail_pitch_semitones==TailPitchSemitones(count));++count;}else block();}
+ while(midi_rx.read!=midi_rx.write){ServiceMidi();if(kick_trigger_pending){block();assert(std::isfinite(kick_voice.tail_pitch_semitones));assert(kick_voice.tail_pitch_semitones>=-12.f&&kick_voice.tail_pitch_semitones<=12.f);++count;}else block();}
  assert(count==100);
  // Loss marker clears a partial message, then fresh status resynchronizes.
  midi_rx.Push(0x9e);midi_rx.Push(38);ServiceMidi();

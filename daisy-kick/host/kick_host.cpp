@@ -11,8 +11,8 @@
  *   bpm=185  hits=4  decay=<0..1>  sub=<0..1>  punch=<0..1>
  *   mackie=<0..1>  tube=<0..1>  bpf=<0..1>  bpfhz=<0..1>
  *   hpf=<0..1>   lpf=<0..1>     (DJ filter position; hpf enables itself)
- *   mackamt=<0..1>  tubeamt=<0..1> (K5 character amount, CC48 / CC49)
- *   model=<0|1>  (CC50: 0 = Mackie, 1 = Tube)   wave=<0..1> (CC64)
+ *   mackamt=<0..1> tubeamt=<0..1> ratamt=<0..1> (CC48 / CC49 / CC73)
+ *   model=<0|1|2> (CC50: Mackie / Tube / RAT)   wave=<0..1> (CC64)
  *   taildelay=<0..1>               (K3, CC42; also enables it, CC43)
  *   tail=<ms of silence after the last hit>  vel=<0..127, default 64>
  *   note=<0..127, default 36>   reverse=<0|1> (CC41)
@@ -308,8 +308,13 @@ int main(int argc, char** argv)
     if(ArgOr(argc, argv, "taildelay", -1.0) >= 0.0)
         SendCC(MIDI_CHANNEL_KICK, CC_TAIL_DELAY_STATE, 127);
     maybe("tubeamt", CC_TUBE_AMOUNT);
-    maybe("model",   CC_CHARACTER_MODEL);
-    maybe("wave",    CC_WAVE);
+    maybe("ratamt",  CC_RAT_AMOUNT);
+    if(ArgOr(argc,argv,"model",-1)>=0){
+        const double model=ArgOr(argc,argv,"model",0);
+        SendCC(MIDI_CHANNEL_KICK,CC_CHARACTER_MODEL,
+               model>=1.5?64:model>=.5?127:0);
+    }
+    maybe("wave",    CC_HARMONICS);
     maybe("reverse", CC_REVERSE_STATE);   /* >= 0.5 = on */
     maybe("tmod",    CC_KICK_TAIL_MOD);
     maybe("belly",   CC_KICK_BELLY);

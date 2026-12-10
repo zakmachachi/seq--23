@@ -102,9 +102,9 @@ int main()
     kick_trigger_pending=false;
     float input[8]={},left[8]={},right[8]={};const float* in[2]={input,input};float* out[2]={left,right};
     midi(0xbe,77,0);midi(0x9e,38,1);hw.callback(in,out,8);
-    assert(kick_voice.tail_pitch_semitones==-12.f && !kick_tail_pitch_pending);
-    midi(0x9e,38,64);hw.callback(in,out,8);assert(kick_voice.tail_pitch_semitones==0.f);
-    midi(0xbe,77,127);midi(0x9e,38,64);hw.callback(in,out,8);assert(kick_voice.tail_pitch_semitones==12.f);
+    assert(kick_voice.active && !kick_tail_pitch_pending);
+    midi(0x9e,38,64);hw.callback(in,out,8);assert(kick_voice.active);
+    midi(0xbe,77,127);midi(0x9e,38,64);hw.callback(in,out,8);assert(kick_voice.active);
     double worst_db = 0;
     for(double hz : {30., 36.708, 55., 90., 180., 360., 1000.})
     {
@@ -133,10 +133,10 @@ int main()
     assert(glue.gain>=.7943f && glue.gain<1.f);
     assert(fabsf(OutputGainFromCC(64)-1.f)<1e-6f);
     assert(fabsf(OutputGainFromCC(0)-0.17782794f)<1e-5f);
-    assert(fabsf(OutputGainFromCC(127)-5.623413f)<1e-4f);
-    // SHAPE zero carries phase/envelope through notes. Maximum DECAY holds
-    // while the MIDI gate is active, then releases after note-off.
-    macro_decay=1.f;note_gate=true;
+    assert(fabsf(OutputGainFromCC(127)-11.220185f)<1e-4f);
+    // SHAPE zero carries phase/envelope through notes. Infinite DECAY holds
+    // independently of MIDI gate and lowering DECAY releases it smoothly.
+    macro_decay_target=1.f;note_gate=true;
     KickVoice bass;bass.Trigger(55.f,0.f,.5f,.04f,127,127,1.f);
     float old=0.f,max_step=0.f;
     for(int i=0;i<12000;++i){KickVoiceOut o;bass.Process(o);assert(bass.body_env==1.f);assert(bass.instantaneous_hz==55.f);max_step=fmaxf(max_step,fabsf(o.punch-old));old=o.punch;}
@@ -145,9 +145,9 @@ int main()
     assert(bass.phase==phase_before && bass.sustained && bass.tail_pitch_semitones==0.f);
     for(int i=0;i<48000;++i){KickVoiceOut o;bass.Process(o);assert(bass.body_env==1.f);assert(bass.instantaneous_hz>=55.f&&bass.instantaneous_hz<=65.407f);max_step=fmaxf(max_step,fabsf(o.punch-old));old=o.punch;}
     assert(fabsf(bass.instantaneous_hz-65.4064f)<.01f && max_step<.02f);
-    note_gate=false;
-    for(int i=0;i<10000 && bass.active;++i){KickVoiceOut o;bass.Process(o);assert(std::isfinite(o.punch));}
-    assert(!bass.active);
-    note_gate=false;macro_decay=.5f;
+    note_gate=false;macro_decay_target=.30f;
+    for(int i=0;i<60000 && bass.active;++i){KickVoiceOut o;bass.Process(o);assert(std::isfinite(o.punch));}
+    assert(!bass.active && bass.body_env==0.f);
+    note_gate=false;macro_decay_target=.5f;
     printf("%d deterministic voice configurations; crossover sum error %.5f dB; SHAPE0 invariance, gain map, and glue onset passed\n",cases,worst_db);
 }

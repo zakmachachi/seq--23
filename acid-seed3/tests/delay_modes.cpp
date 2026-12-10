@@ -15,7 +15,7 @@ int main(){
     assert(maxDelta<.07f);assert(tap.current==17001 && tap.fade==0);
     SynthFx fx;Clock clock;clock.haveTick=true;clock.periodSamples=1000;
     fx.target[3]=fx.amount[3]=1;float onset=0;
-    for(unsigned i=0;i<37000;++i){float y=fx.Process(i==0?1.f:0.f,110,clock);if(i>0&&i<36000)assert(fabsf(y)<1e-8f);if(i==36000)onset=y;}
+    for(unsigned i=0;i<37000;++i){float y=fx.Process(i==0?1.f:0.f,110,clock,i,true);if(i>0&&i<36000)assert(fabsf(y)<1e-8f);if(i==36000)onset=y;}
     assert(onset>.1f);
     Engine e;e.acid.SetCC(30,127);e.acid.NoteOn(45,127);float peak=0,transition=0,old=0;
     for(unsigned i=0;i<144000;++i){

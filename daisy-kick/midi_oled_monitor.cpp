@@ -10,6 +10,7 @@
 #include "input_gate.h"
 #include "../include/FixedDelayTap.h"
 #include "../include/KickShapeModel.h"
+#include "../include/RatDistortion.h"
 #include "effects/HeldFxEngine.h"
 #include "../include/SoftSynthProtocol.h"
 
@@ -503,6 +504,7 @@ static constexpr uint8_t CC_BPF_LAYER3_FREQUENCY    = 46;
 static constexpr uint8_t CC_BPF_LAYER_COUNT         = 47;
 static constexpr uint8_t CC_MACKIE_AMOUNT           = 48;
 static constexpr uint8_t CC_TUBE_AMOUNT          = 49;
+static constexpr uint8_t CC_RAT_AMOUNT           = 73;
 static constexpr uint8_t CC_CHARACTER_MODEL         = 50;
 static constexpr uint8_t CC_KICK_SHAPE_ABSOLUTE     = 51;
 static constexpr uint8_t CC_PUMP_STATE              = 52;
@@ -709,7 +711,7 @@ static volatile float macro_character_wet = 0.0f;
  * UI / requested character model.
  * Audio DSP owns its actual active model internally.
  */
-static volatile bool macro_character_tube = false;
+static volatile uint8_t macro_character_model = 0; // 0=Mackie, 1=Tube, 2=RAT
 
 /*
  * Main-loop MIDI code ONLY writes these request flags.
@@ -717,7 +719,7 @@ static volatile bool macro_character_tube = false;
  * reset/switch Mackie/Tube DSP state.
  */
 static volatile bool character_switch_pending = false;
-static volatile bool character_switch_target_tube = false;
+static volatile uint8_t character_switch_target_model = 0;
 
 /* Button-5 edge latch: repeated held CC values cannot retrigger switching. */
 static bool character_button_down = false;
@@ -789,6 +791,7 @@ static constexpr uint32_t MACRO_FX_LONG_PRESS_MS = 500;
  */
 static volatile float macro_mackie_amount = 0.0f;
 static volatile float macro_tube_amount = 0.0f;
+static volatile float macro_rat_amount = 0.0f;
 
 
 
@@ -844,15 +847,14 @@ static inline float SmoothstepAdded(float x)
    MUSICAL MACRO MAPPINGS
    ============================================================ */
 
-/* DECAY remains the 909 amplitude-envelope control. Its midpoint is close
- * to the measured 909 reference; the range extends from a short drum to a
- * pitched kick tails up to 2.4 seconds. */
+/* DECAY is the post-impact T30. CC126 reaches a 16-beat tail; CC127 holds
+ * indefinitely until the live control is moved back below maximum. */
 static float MacroDecaySeconds(float x)
 {
     x = Clamp01Added(x);
-    /* T30 after the 60 ms body plateau: 40 ms..2.4 s. SHAPE=0 can use CC40=127
-     * for gate-held sustain; matching note-off still gives a smooth release. */
-    return 0.040f * powf(60.0f, x);
+    if(x>=0.99999f)return INFINITY;
+    const float max_seconds=960.0f/fmaxf(20.0f,60000.0f/fmaxf(1.0f,perf_quarter_note_ms));
+    return 0.040f * powf(max_seconds/0.040f,x);
 }
 
 
@@ -1167,10 +1169,11 @@ static constexpr float KICK_BODY_INTERNAL_LEVEL = 0.55f;
 static constexpr float KICK_MIN_AUDIO_ENV = 0.00001f;
 static constexpr float KICK_DECAY_COEFF_SMOOTH = 0.0025f;
 static constexpr float RAW_909_SOURCE_SMOOTH_A = 0.004158f; // 5 ms source switch
-static constexpr float RAW_909_BODY_HOLD_MS = 60.0f;
+static constexpr float RAW_909_BODY_HOLD_MS = 100.0f;
 static constexpr float RAW_909_SWEEP_TAU_SCALE = 0.36f;
 static constexpr float RAW_909_ATTACK_HARMONIC_COEFF = 0.9965338f; // 6 ms
 static constexpr uint32_t RAW_909_RETRIGGER_SAMPLES = 240; // 5 ms two-voice handoff
+static constexpr uint32_t RAW_909_TAIL_RELEASE_SAMPLES = 96; // 2 ms, old tail clears ahead of impact
 
 static inline float Decay60Coefficient(float seconds)
 {
@@ -1209,11 +1212,15 @@ struct KickVoice
     bool active = false;
     bool sustained = false;
     bool infinite_sustain = false;
+    float decay_scale = 1.0f;
+    uint8_t decay_control = 255;
+    uint16_t decay_bpm = 0;
     uint32_t age = 0;
     float phase = 0.5f; // deterministic negative-going zero crossing
     float base_hz = KICK_FIXED_FREQUENCY_HZ;
     float instantaneous_hz = KICK_FIXED_FREQUENCY_HZ;
     float sweep_start_ratio = 1.0f, sweep_peak_ratio = 1.0f;
+    float punch_aggression = 0.0f;
     float sweep_decay_coeff = 1.0f, sweep_tail = 1.0f;
     float attack_harmonic_env = 1.0f;
     float harmonics_amount = 0.0f;
@@ -1231,8 +1238,8 @@ struct KickVoice
     void Reset() { *this = KickVoice(); }
     void SetDecay(float seconds, bool infinite=false)
     {
-        infinite_sustain = sustained && infinite;
-        decay_coeff_target = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(seconds, .0212f, 2.4f));
+        infinite_sustain = infinite;
+        decay_coeff_target = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(seconds, .0212f, 16.0f));
         if(!active) decay_coeff = decay_coeff_target;
     }
     void Trigger(float frequency, float kick_shape, float sweep_time_control,
@@ -1243,11 +1250,15 @@ struct KickVoice
         const float old_hz = instantaneous_hz;
         const float old_env = body_env;
         const float old_character = character_mix;
+        decay_scale = kick_temp_decay_active ? 0.5f : 1.0f;
+        decay_control = 255;
+        decay_bpm = 0;
         const float character = SmoothstepAdded(Clamp01Added(kick_shape) * 5.0f);
         active = true;
         age = 0;
         base_hz = ClampAdded(frequency, KICK_CHROMATIC_MIN_HZ, KICK_CHROMATIC_MAX_HZ);
         character_mix_target = character;
+        punch_aggression = sqrtf(Clamp01Added(kick_shape));
         if(kick_shape <= 0.000001f)
         {
             // Shape zero is legato bass: carry oscillator phase, glide note
@@ -1260,7 +1271,7 @@ struct KickVoice
             character_mix = was_active ? old_character : 0.0f;
             body_env = was_active ? old_env : 1.0f;
             infinite_sustain = macro_decay_target >= 0.99999f;
-            decay_coeff_target = decay_coeff = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(decay_seconds,.0212f,2.4f));
+            decay_coeff_target = decay_coeff = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(decay_seconds,.0212f,16.0f));
             sweep_start_ratio = sweep_peak_ratio = sweep_tail = 1.0f;
             tail_pitch_semitones = 0.0f;
             tail_lfo_increment = 0.0f;
@@ -1299,6 +1310,15 @@ struct KickVoice
     void Process(KickVoiceOut& o)
     {
         if(!active) return;
+        const float decay_value=Clamp01Added(macro_decay_target)*decay_scale;
+        const uint8_t decay_cc=static_cast<uint8_t>(decay_value*127.f+0.5f);
+        const uint16_t current_bpm=static_cast<uint16_t>(60000.0f/fmaxf(1.0f,perf_quarter_note_ms)+0.5f);
+        if(decay_cc!=decay_control || current_bpm!=decay_bpm){
+            decay_control=decay_cc;decay_bpm=current_bpm;
+            const float normalized=float(decay_cc)/127.f;
+            const float seconds=MacroDecaySeconds(normalized);
+            SetDecay(seconds,normalized>=.99999f);
+        }
         decay_coeff += (decay_coeff_target-decay_coeff) * KICK_DECAY_COEFF_SMOOTH;
         character_mix += (character_mix_target-character_mix) * 0.00104112f;
 
@@ -1373,6 +1393,17 @@ struct KickVoice
         waveform = enriched / sqrtf(1.0f + added_energy);
         }
         attack_harmonic_env *= RAW_909_ATTACK_HARMONIC_COEFF;
+        if(!sustained && age>=MsToSamples(20.f) && age<=MsToSamples(100.f)){
+            const float t=float(age-MsToSamples(20.f))/float(MsToSamples(80.f));
+            const float bump=t<.25f?SmoothstepAdded(t/.25f)
+                :1.f-SmoothstepAdded((t-.25f)/.75f);
+            // SHAPE also adds a time-limited second/third harmonic hammer.
+            // At a 30..80 Hz body pitch these land across roughly 60..240 Hz,
+            // while the fundamental/sub level stays unchanged.
+            const float drive=punch_aggression*bump;
+            waveform+=drive*(.24f*sinf(phase*TWO_PI*2.f)
+                             -.13f*sinf(phase*TWO_PI*3.f));
+        }
         float sample = waveform * body_env * KICK_BODY_INTERNAL_LEVEL;
 
         o.punch = sample;
@@ -1380,14 +1411,9 @@ struct KickVoice
         phase += frequency / SAMPLE_RATE;
         phase -= floorf(phase);
         if(age >= sweep_rise_samples) sweep_tail *= sweep_decay_coeff;
-        if(sustained && note_gate && infinite_sustain)
-            body_env += (1.0f-body_env) * 0.00041658f;
-        else if(sustained)
-            body_env *= infinite_sustain ? BodyDecayCoefficient(.040f) : decay_coeff;
-        else if(age >= body_hold_samples)
+        if(!infinite_sustain && age >= body_hold_samples)
         {
-            const float effective_decay = 1.0f - character_mix * (1.0f-decay_coeff);
-            body_env *= effective_decay;
+            body_env *= decay_coeff;
         }
         ++age;
         last_output = sample;
@@ -1421,7 +1447,7 @@ static void TriggerKickVoice(uint8_t velocity)
 {
     const bool continuous_bass = macro_kick_shape <= 0.000001f;
     const float hit_decay = kick_ground_decay_override ? 0.323f
-        : (kick_temp_decay_active ? 0.0f : macro_decay_target);
+        : (kick_temp_decay_active ? macro_decay_target*0.5f : macro_decay_target);
     const float hit_decay_seconds = MacroDecaySeconds(hit_decay);
     // Keep the outgoing-hit handoff brief, then stop it so long-decay hits
     // cannot continue phasing against later notes.
@@ -4304,9 +4330,9 @@ struct MackieOversampling
 };
 struct CharacterAlignment
 {
-    float history[48] = {}; int pos=0;
-    void Reset(){ *this=CharacterAlignment(); }
-    float Process(float x){float y=history[pos];history[pos]=x;if(++pos==48)pos=0;return y;}
+    float history[48] = {}; int pos=0, delay=48;
+    void Reset(int samples=48){ *this=CharacterAlignment(); delay=samples<1?1:samples>48?48:samples; }
+    float Process(float x){float y=history[pos];history[pos]=x;if(++pos==delay)pos=0;return y;}
 };
 static CharacterAlignment clean_alignment;
 
@@ -4453,11 +4479,12 @@ static constexpr float TUBE_BLOCKING_RECOVER_A = 0.0000868f; /* ~60 ms at the 4x
  * at amount 0.3) while +1 adds to it like the old Tube did (0.70 -> 0.83 ->
  * 0.96 at 0.3/0.8, old engine 0.81 -> 0.86 -> 0.94).
  */
-static constexpr float TUBE_OUTPUT_GAIN = 1.0f;
+static constexpr float TUBE_OUTPUT_GAIN = 0.20f; // leave headroom for the additive return
 
 
 struct MacroTubeProcessor
 {
+    MackieOversampling os;
     Biquad plate_bump;
 
     float previous_input = 0.0f;
@@ -4513,8 +4540,9 @@ struct MacroTubeProcessor
 
     void Reset()
     {
+        os.Reset();
         plate_bump.Reset();
-        plate_bump.SetBandpass(180.0f, 0.70f);
+        plate_bump.SetBandpass(180.0f, 0.70f, SAMPLE_RATE*4.0f);
 
         previous_input = 0.0f;
         pre_lp_1 = pre_lp_2 = 0.0f;
@@ -4539,6 +4567,7 @@ struct MacroTubeProcessor
             couple_out_x = couple_out_y = 0.0f;
             block_1 = block_2 = 0.0f;
             post_lp_1 = post_lp_2 = 0.0f;
+            os.Push(pre_lp_2);os.ClearOutput();
             plate_bump.Process(0.0f);
             return 0.0f;
         }
@@ -4552,14 +4581,13 @@ struct MacroTubeProcessor
         couple_in += couple_a * (pre_lp_2 - couple_in);
         float grid = pre_lp_2 - couple_in;
 
-        float stage2_sum = 0.0f;
-
-        for(int os = 1; os <= 4; ++os)
+        os.Push(grid);
+        constexpr float dc_r = 0.99983747f; // 5 Hz at 192 kHz
+        constexpr float post_a = 0.218f; // two poles at approximately 7.5 kHz
+        float decimated=0.0f;
+        for(int phase=0;phase<4;++phase)
         {
-            float t = static_cast<float>(os) * 0.25f;
-            float x =
-                (previous_input + (grid - previous_input) * t) *
-                TUBE_INPUT_GAIN;
+            float x=os.Upsample(phase)*TUBE_INPUT_GAIN;
 
             /* Stage 1, with its bias dragged down by grid current. */
             float bias_1 = TUBE_STAGE1_BIAS - block_1 * TUBE_BLOCKING_DEPTH;
@@ -4585,27 +4613,18 @@ struct MacroTubeProcessor
                                           : TUBE_BLOCKING_RECOVER_A) *
                 (grid_current_2 - block_2);
 
-            stage2_sum += s2;
+            /* Output coupling, plate bump and top rolloff remain inside the
+             * oversampled path so their nonlinear input cannot alias back. */
+            float coupled=s2-couple_out_x+dc_r*couple_out_y;
+            couple_out_x=s2;couple_out_y=coupled;
+            float voiced=coupled+plate_bump.Process(coupled)*.35f;
+            post_lp_1+=post_a*(voiced-post_lp_1);
+            post_lp_2+=post_a*(post_lp_1-post_lp_2);
+            float y=os.Downsample(post_lp_2,phase==0);
+            if(phase==0)decimated=y;
         }
 
-        previous_input = grid;
-
-        float stage2 = stage2_sum * 0.25f;
-
-        /* Output coupling cap / DC block. */
-        constexpr float dc_r = 0.99935f;
-        float coupled = stage2 - couple_out_x + dc_r * couple_out_y;
-        couple_out_x = stage2;
-        couple_out_y = coupled;
-
-        /* Plate-load low-mid bump. */
-        float voiced = coupled + plate_bump.Process(coupled) * 0.35f;
-
-        constexpr float post_a = 0.62500000f; /* ~7.5 kHz */
-        post_lp_1 += post_a * (voiced - post_lp_1);
-        post_lp_2 += post_a * (post_lp_1 - post_lp_2);
-
-        return post_lp_2 * TUBE_OUTPUT_GAIN * param_tube_gain;
+        return decimated * TUBE_OUTPUT_GAIN * param_tube_gain;
     }
 };
 
@@ -4615,9 +4634,12 @@ struct MacroCharacterProcessor
     static constexpr float MAX_PARALLEL_BLEND = 0.65f;
     MacroMackieProcessor mackie;
     MacroTubeProcessor tube;
+    RatDistortion rat;
+    CharacterAlignment rat_alignment;
 
     float mackie_amount_smoothed = 0.0f;
     float tube_amount_smoothed = 0.0f;
+    float rat_amount_smoothed = 0.0f;
 
     enum class SwitchState
     {
@@ -4627,8 +4649,8 @@ struct MacroCharacterProcessor
     };
 
     SwitchState switch_state = SwitchState::STABLE;
-    bool active_tube = false;
-    bool desired_tube = false;
+    uint8_t active_model = 0;
+    uint8_t desired_model = 0;
     float transition_gain = 1.0f;
 
     static bool AudioValueSafe(float x)
@@ -4644,9 +4666,10 @@ struct MacroCharacterProcessor
     float tube_notch_hz = 0.0f;
     void PrepareTube()
     {
-        tube.Reset(); tube_alignment.Reset();
+        tube.Reset(); tube_alignment.Reset(24);
         tube_return_dc_state = 0.0f; tube_fundamental_notch.Reset();
     }
+    void PrepareRat(){rat.Reset();rat_alignment.Reset();}
     // Track the settled kick fundamental so the Tube return leaves it to
     // the clean kick (called on every kick trigger).
     void SetFundamental(float hz)
@@ -4661,22 +4684,23 @@ struct MacroCharacterProcessor
     {
         PrepareMackie();
         PrepareTube();
+        PrepareRat();
         mackie_amount_smoothed = 0.0f;
         tube_amount_smoothed = 0.0f;
-        active_tube = macro_character_tube;
-        desired_tube = active_tube;
+        rat_amount_smoothed = 0.0f;
+        active_model = macro_character_model;
+        desired_model = active_model;
         switch_state = SwitchState::STABLE;
         transition_gain = 1.0f;
         character_switch_pending = false;
-        character_switch_target_tube = active_tube;
+        character_switch_target_model = active_model;
     }
 
     void Trigger()
     {
         // A Mackie channel is a continuous analogue path: preserve its filter,
         // bias and converter history across kick boundaries to avoid clicks.
-        if(active_tube)
-            PrepareTube();
+        if(active_model==1) PrepareTube();
     }
 
     void ConsumeSwitchRequest()
@@ -4684,9 +4708,9 @@ struct MacroCharacterProcessor
         if(!character_switch_pending)
             return;
 
-        desired_tube = character_switch_target_tube;
+        desired_model = character_switch_target_model;
         character_switch_pending = false;
-        if(desired_tube != active_tube)
+        if(desired_model != active_model)
             switch_state = SwitchState::FADE_TO_ZERO;
     }
 
@@ -4698,7 +4722,7 @@ struct MacroCharacterProcessor
 
     float ProcessSelectedWet(float input)
     {
-        if(active_tube)
+        if(active_model==1)
         {
             float target = character_shed_active ? 0.0f : Clamp01Added(macro_tube_amount);
             tube_amount_smoothed = SmoothAmount(tube_amount_smoothed, target);
@@ -4720,6 +4744,18 @@ struct MacroCharacterProcessor
                 return 0.0f;
             }
             return wet;
+        }
+
+        if(active_model==2)
+        {
+            float target = character_shed_active ? 0.0f : Clamp01Added(macro_rat_amount);
+            rat_amount_smoothed = SmoothAmount(rat_amount_smoothed,target);
+            if(rat_amount_smoothed<=CHARACTER_HEAVY_PROCESS_EPSILON){
+                rat_amount_smoothed=0.f;rat.Process(input,0.f,SAMPLE_RATE);return input;
+            }
+            float wet=rat.Process(input,rat_amount_smoothed,SAMPLE_RATE);
+            wet=rat_alignment.Process(wet);
+            return AudioValueSafe(wet)?wet:input;
         }
 
         float target = character_shed_active ? 0.0f : Clamp01Added(macro_mackie_amount);
@@ -4744,7 +4780,7 @@ struct MacroCharacterProcessor
         ConsumeSwitchRequest();
         float colored = ProcessSelectedWet(character_input);
         float selected;
-        if(active_tube)
+        if(active_model==1)
         {
             // Old Tube: the dirty return is added to the full dry kick.
             selected = dry_input + colored;
@@ -4753,7 +4789,8 @@ struct MacroCharacterProcessor
         {
             /* Keep at least 35% phase-aligned dry body at the extreme setting;
              * this preserves the kick's fundamental and leaves output headroom. */
-            float blend = mackie_amount_smoothed * MAX_PARALLEL_BLEND;
+            float amount=active_model==2?rat_amount_smoothed:mackie_amount_smoothed;
+            float blend = amount * MAX_PARALLEL_BLEND;
             selected = dry_input + (colored - dry_input) * blend;
         }
         constexpr float transition_step = 1.0f / (SAMPLE_RATE * 0.010f);
@@ -4764,12 +4801,10 @@ struct MacroCharacterProcessor
             if(transition_gain <= 0.0f)
             {
                 transition_gain = 0.0f;
-                active_tube = desired_tube;
-
-                if(active_tube)
-                    PrepareTube();
-                else
-                    PrepareMackie();
+                active_model = desired_model;
+                if(active_model==1) PrepareTube();
+                else if(active_model==2) PrepareRat();
+                else PrepareMackie();
 
                 switch_state = SwitchState::FADE_FROM_ZERO;
                 return dry_input;
@@ -6829,7 +6864,7 @@ static bool HandleSixMacroCC(
         {
             macro_mackie_amount = v;
 
-            if(!macro_character_tube)
+            if(macro_character_model==0)
                 macro_character_wet = v;
 
             return true;
@@ -6839,40 +6874,28 @@ static bool HandleSixMacroCC(
         {
             macro_tube_amount = v;
 
-            if(macro_character_tube)
+            if(macro_character_model==1)
                 macro_character_wet = v;
 
             return true;
         }
 
+        case CC_RAT_AMOUNT:
+            macro_rat_amount = v;
+            if(macro_character_model==2)macro_character_wet=v;
+            return true;
+
         case CC_CHARACTER_MODEL:
         {
-            bool requested =
-                value >= 64;
-
-
-            /*
-             * Absolute model state: repeated messages are idempotent.
-             * No toggle ambiguity and no button edge-state dependency.
-             */
-            if(requested !=
-               macro_character_tube)
-            {
-                macro_character_tube =
-                    requested;
-
-                character_switch_target_tube =
-                    requested;
-
-                character_switch_pending =
-                    true;
+            // Preserve old endpoint values: 0=Mackie and 127=Tube; 64=RAT.
+            uint8_t requested=value>=96?1:(value>=32?2:0);
+            if(requested!=macro_character_model){
+                macro_character_model=requested;
+                character_switch_target_model=requested;
+                character_switch_pending=true;
             }
-
-
-            macro_character_wet =
-                requested
-                ? macro_tube_amount
-                : macro_mackie_amount;
+            macro_character_wet=requested==1?macro_tube_amount:
+                                requested==2?macro_rat_amount:macro_mackie_amount;
 
             return true;
         }
@@ -7083,10 +7106,9 @@ static bool HandleSixMacroCC(
         /* K5 physical knob: amount for whichever character model is active. */
         case CC_MACRO_CHARACTER_WET_LEGACY:
         {
-            if(macro_character_tube)
-                macro_tube_amount = v;
-            else
-                macro_mackie_amount = v;
+            if(macro_character_model==1)macro_tube_amount=v;
+            else if(macro_character_model==2)macro_rat_amount=v;
+            else macro_mackie_amount=v;
             macro_character_wet = v;
             return true;
         }
@@ -7104,14 +7126,12 @@ static bool HandleSixMacroCC(
                  */
                 float live_amount = Clamp01Added(macro_character_wet);
 
-                macro_character_tube = !macro_character_tube;
+                macro_character_model=uint8_t((macro_character_model+1u)%3u);
+                if(macro_character_model==1)macro_tube_amount=live_amount;
+                else if(macro_character_model==2)macro_rat_amount=live_amount;
+                else macro_mackie_amount=live_amount;
 
-                if(macro_character_tube)
-                    macro_tube_amount = live_amount;
-                else
-                    macro_mackie_amount = live_amount;
-
-                character_switch_target_tube = macro_character_tube;
+                character_switch_target_model=macro_character_model;
                 character_switch_pending = true;
                 macro_character_wet = live_amount;
             }
@@ -7680,7 +7700,8 @@ static void AudioCallback(
                 Clamp01Added(macro_amp_hold)*127.f + 0.5f);
             const float hold_ms = kickdaisy::ampHoldMs(hold_cc,sweep_ms,whole_note_ms);
             amp_hold_samples_for_hit = static_cast<uint32_t>(hold_ms*0.001f*SAMPLE_RATE);
-            amp_hold_open_for_hit = hold_cc >= 127;
+            amp_hold_open_for_hit = hold_cc >= 127 ||
+                kick_temp_decay_active || macro_decay_target >= 126.f/127.f;
         }
     }
 
@@ -7718,14 +7739,15 @@ static void AudioCallback(
         KickVoiceOut voice, previous_voice;
         kick_voice_previous.Process(previous_voice);
         kick_voice.Process(voice);
-        if(kick_voice_handoff_age < RAW_909_RETRIGGER_SAMPLES)
+        if(kick_voice_handoff_age < RAW_909_TAIL_RELEASE_SAMPLES)
         {
             const float t = float(kick_voice_handoff_age) /
-                            float(RAW_909_RETRIGGER_SAMPLES);
-            const float fade = SmoothstepAdded(t);
-            voice.punch = previous_voice.punch * (1.0f - fade) +
-                          voice.punch * fade;
-            if(++kick_voice_handoff_age >= RAW_909_RETRIGGER_SAMPLES)
+                            float(RAW_909_TAIL_RELEASE_SAMPLES);
+            // Keep the new strike at full level and release only the old
+            // tail with a zero-slope 2 ms fade. The old tail is gone before
+            // the new voice's 1 ms attack reaches its full transient.
+            voice.punch += previous_voice.punch * (1.0f-SmoothstepAdded(t));
+            if(++kick_voice_handoff_age >= RAW_909_TAIL_RELEASE_SAMPLES)
                 kick_voice_previous.active = false;
         }
         KickVoiceOut overlay, overlay_previous;
@@ -7771,9 +7793,7 @@ static void AudioCallback(
             // the established centre setting (CC64 = 130 ms), with finer
             // resolution throughout the useful range.
             const float tail_start_value = tail_start_smooth * 127.0f;
-            const float start_ms = tail_start_value <= 64.0f
-                ? tail_start_value * (130.0f / 64.0f)
-                : 130.0f + (tail_start_value - 64.0f) * (70.0f / 63.0f);
+            const float start_ms = 40.0f + tail_start_value * (60.0f / 127.0f);
             const float start_seconds = start_ms * 0.001f;
             const float elapsed = age - start_seconds;
             const float edge = kick_cutoff_enabled
@@ -7801,7 +7821,7 @@ static void AudioCallback(
         float amp_env_target = 0.0f;
         if(raw_kick_age_samples != UINT32_MAX)
         {
-            constexpr uint32_t attack_samples = uint32_t(0.005f*SAMPLE_RATE);
+            constexpr uint32_t attack_samples = uint32_t(0.001f*SAMPLE_RATE);
             constexpr uint32_t release_samples = uint32_t(0.020f*SAMPLE_RATE);
             const uint32_t age = raw_kick_age_samples;
             if(age < attack_samples)
@@ -8668,10 +8688,10 @@ int main(void)
 
     macro_mackie_amount = 0.0f;
     macro_tube_amount = 0.0f;
+    macro_rat_amount = 0.0f;
     macro_character_wet = 0.0f;
 
-    character_switch_target_tube =
-        macro_character_tube;
+    character_switch_target_model = macro_character_model;
 
     character_switch_pending = false;
 

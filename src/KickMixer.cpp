@@ -11,6 +11,7 @@ constexpr uint8_t CC_COMP_ENABLE = 69;
 constexpr uint8_t CC_ACID_DELAY_RATE = 108;
 constexpr uint8_t CC_CUTOFF_TIME = 71;
 constexpr uint8_t CC_CUTOFF_ENABLE = 72;
+constexpr uint8_t CC_KICK_MICROTIMING = 74; // Teensy scheduler setting, not sent to the Seed.
 
 int rateIndex(uint8_t value){
   static const uint8_t points[7]={0,21,42,64,85,106,127};
@@ -39,6 +40,14 @@ void KickMixer::begin(SendCC send, void* context){
   for(uint8_t i=0;i<CONTROL_COUNT;++i) send_(context_,ccFor((Control)i),value_[i]);
   send_(context_,CC_COMP_ENABLE,compressorEnabled_?127:0);
   send_(context_,CC_CUTOFF_ENABLE,cutoffEnabled_?127:0);
+  send_(context_,CC_KICK_MICROTIMING,microtiming_);
+}
+
+void KickMixer::setMicrotiming(uint8_t value){
+  if(value>127)value=127;
+  microtiming_=value;
+  if(send_)send_(context_,CC_KICK_MICROTIMING,microtiming_);
+  dirty_=true;
 }
 
 void KickMixer::send(Control control){
@@ -58,6 +67,7 @@ void KickMixer::setActive(bool active){
     if(send_&&send_(context_,CC_COMP_ENABLE,compressorEnabled_?127:0))enablePending_=false;
     cutoffEnablePending_=true;
     if(send_&&send_(context_,CC_CUTOFF_ENABLE,cutoffEnabled_?127:0))cutoffEnablePending_=false;
+    if(send_)send_(context_,CC_KICK_MICROTIMING,microtiming_);
   }
 }
 
@@ -73,6 +83,15 @@ void KickMixer::sampleAngle(uint8_t knob,float angle){
   potAccumulated_[knob]+=-delta*(128.f/6.2831853f);
   if(fabsf(potAccumulated_[knob])<2.f)return;
   int ticks=(int)potAccumulated_[knob];potAccumulated_[knob]-=ticks;
+  if(knob==REVERB && microtimingSelected_){
+    int next=(int)microtiming_+ticks;
+    if(next<0)next=0;
+    if(next>127)next=127;
+    if(next==microtiming_)return;
+    microtiming_=(uint8_t)next;
+    if(send_)send_(context_,CC_KICK_MICROTIMING,microtiming_);
+    dirty_=true;return;
+  }
   int next=(int)value_[knob]+ticks;
   if(next<0)next=0;
   if(next>127)next=127;
@@ -95,6 +114,10 @@ void KickMixer::buttonEdge(uint8_t button,bool pressed,uint32_t now){
     cutoffEnabled_=!cutoffEnabled_;
     cutoffEnablePending_=true;
     if(send_&&send_(context_,CC_CUTOFF_ENABLE,cutoffEnabled_?127:0))cutoffEnablePending_=false;
+    dirty_=true;
+  } else if(button==REVERB){
+    microtimingSelected_=!microtimingSelected_;
+    potInitialized_[REVERB]=false;potAccumulated_[REVERB]=0.f;
     dirty_=true;
   }
 }
@@ -133,16 +156,16 @@ void KickMixer::restoreFrom(const SavedState& in){
 }
 
 void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
-  static const char* names[CONTROL_COUNT]={"GATE START","ACID RATE","TANH AMT","KICK GAIN","CUT RAMP","REVERB"};
+  static const char* names[CONTROL_COUNT]={"PUNCH END","ACID RATE","TANH AMT","KICK GAIN","CUT RAMP","REVERB"};
   d.clearDisplay();d.setTextWrap(false);d.setTextColor(SH110X_WHITE);
   d.setTextSize(1);d.setCursor(0,0);d.print(focus?"KICK BACK MENU 2":"KICK END STAGE");
   for(uint8_t i=0;i<CONTROL_COUNT;++i){
     uint8_t y=8+i*8;
-    d.setCursor(0,y);d.print(i+1);d.print(' ');d.print(names[i]);d.setCursor(83,y);
+    d.setCursor(0,y);d.print(i+1);d.print(' ');
+    d.print(i==REVERB&&microtimingSelected_?"KICK ADVANCE":names[i]);d.setCursor(83,y);
     if(i==TAIL_START){
       const uint8_t value=value_[i];
-      const uint16_t ms=value<=64 ? (uint16_t)value*130/64
-                                  : 130+(uint16_t)(value-64)*70/63;
+      const uint16_t ms=40+(uint16_t)value*60/127;
       d.print(ms);d.print("ms");
     }
     else if(i==ACID_DELAY_RATE)d.print(delayRateName(value_[i]));
@@ -151,11 +174,12 @@ void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
       float db=value_[i]<=64?-15.f*(64.f-value_[i])/64.f:21.f*(value_[i]-64.f)/63.f;
       char text[10];snprintf(text,sizeof(text),"%+.1fdB",db);d.print(text);
     }else if(i==TAIL_HOLD){d.print((uint16_t)(2.f+58.f*value_[i]/127.f));d.print("ms");}
+    else if(i==REVERB&&microtimingSelected_){d.print('-');d.print(microtiming_*20u/127u);d.print("ms");}
     else {d.print((uint16_t)value_[i]*100/127);d.print('%');}
   }
   d.setCursor(0,57);
   if(focus){d.print(compressorEnabled_?"3 CMP:ON":"3 CMP:OFF");d.print(" 5 CUT:");d.print(cutoffEnabled_?"ON":"OFF");}
-  else d.print("K3 COMP / K5 CUTOFF");
+  else d.print(microtimingSelected_?"K3 CMP K5 CUT K6 ADV 0-20ms":"K3 CMP K5 CUT K6 CLICK=ADV");
   d.setTextWrap(true);oledFlush(d);
 }
 

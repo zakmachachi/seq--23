@@ -73,11 +73,13 @@ inline float bellyScale(uint8_t cc){
   return cc <= 64 ? .35f + .65f * cc / 64.f : 1.f + (cc - 64) / 63.f;
 }
 
-// MacroDecaySeconds: ~30 dB down this long after the 60 ms 909 body plateau;
-// the upper range extends to 2.4 s for rolling, sustained bass-note kicks.
-inline float decaySeconds(uint8_t decay){
-  float s = .040f * powf(60.f, decay / 127.f);
-  return s < .040f ? .040f : (s > 2.400f ? 2.400f : s);
+// MacroDecaySeconds: T30 after the 100 ms click/punch section. The top
+// position is an indefinite sustain; one step below is a sixteen-beat tail.
+inline float decaySeconds(uint8_t decay,uint32_t bpm=120){
+  float x=float(decay)/127.f;
+  if(decay>=127)return INFINITY;
+  float maxSeconds=960.f/fmaxf(20.f,float(bpm)); // 16 quarter notes
+  return .040f*powf(maxSeconds/.040f,x);
 }
 
 // MacroTailDelayMs: silent gap length, starting after BELLY and a 3 ms fall.
@@ -136,7 +138,7 @@ struct KickShapeInputs {
 // A scope preview of the raw oscillator and its short harmonic attack shoulder.
 struct KickShape {
   float f0 = 55, depth = 0, sweepMs = 28, decayS = .127f;
-  float peakRatio = 1, startRatio = 1, riseMs = 4.7f, bodyHoldMs = 60.f;
+  float peakRatio = 1, startRatio = 1, riseMs = 4.7f, bodyHoldMs = 100.f;
 
   void compute(const KickShapeInputs& in){
     using namespace kickdaisy;
@@ -145,7 +147,7 @@ struct KickShape {
     startRatio = 1.f + .28f * (peakRatio - 1.f);
     depth = peakRatio - 1.f;
     sweepMs = kickdaisy::sweepMs(in.shape, in.sweepTime);
-    decayS = decaySeconds(in.decay);
+    decayS = decaySeconds(in.decay,in.bpm);
     riseMs = fmaxf(.5f, sweepMs * .15f);
   }
 
@@ -211,6 +213,8 @@ void drawCurveIcon(D& d, int x, int y, int w, int h, uint8_t curve, uint16_t whi
 // with TAIL DELAY on, long enough to show the tail all the way back.
 inline float kickViewMs(const KickShape& k){
   float ms = k.bodyHoldMs + 2.1f * k.decayS * 1000.f;
+  if(!isfinite(ms))ms=5000.f;
+  if(ms>10000.f)ms=10000.f;
   return ms < 150.f ? 150.f : ms;
 }
 

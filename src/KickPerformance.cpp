@@ -6,8 +6,8 @@
 #include <string.h>
 
 namespace {
-constexpr uint8_t CC[] = {90,91,92,93,30,31,32,33,34,35,36,40,41,42,43,44,45,46,47,48,49,50,51,52,37,38,39,78};
-constexpr uint8_t PARAM_CC[] = {30,31,32,33,34,35,36,40,42,44,45,46,48,49,51,37,38,39,93,78};
+constexpr uint8_t CC[] = {90,91,92,93,30,31,32,33,34,35,36,40,41,42,43,44,45,46,47,48,49,50,51,52,37,38,39,78,73};
+constexpr uint8_t PARAM_CC[] = {30,31,32,33,34,35,36,40,42,44,45,46,48,49,51,37,38,39,93,78,73};
 static_assert(sizeof(PARAM_CC)==KickPerformance::PARAM_COUNT, "Missing parameter CC");
 static_assert(sizeof(CC)==KickPerformance::CC_SLOTS, "CC table and pending slots differ");
 constexpr uint8_t STUT_VALUES[] = {16,48,80,112};
@@ -48,7 +48,7 @@ KickPerformance::Parameter KickPerformance::assignment(uint8_t knob) const {
     case 1: return DECAY;
     case 2: return TAIL;
     case 3: return (Parameter)(BPF1 + state_.editedBpfLayer);
-    case 4: return state_.selectedCharacterModel ? TUBE : MACKIE;
+    case 4: return state_.selectedCharacterModel==1 ? TUBE : state_.selectedCharacterModel==2 ? RAT : MACKIE;
     default: return SHAPE;
   }
 }
@@ -66,6 +66,7 @@ uint8_t& KickPerformance::position(Parameter p){
     case EROSION_FREQ: return erosionFrequency_;
     case PITCH: return pitch_;
     case SWEEP: return *sweepTime_;
+    case RAT: return ratAmount_;
     case DECAY: return state_.decay;
     case TAIL: return state_.tailDelayAmount;
     case BPF1: case BPF2: case BPF3: return state_.bpfFrequencyValue[p - BPF1];
@@ -128,7 +129,7 @@ void KickPerformance::snapshot(){
   queue(41, state_.reverseEnabled ? 127 : 0);
   queue(43, state_.tailDelayEnabled ? 127 : 0);
   queue(47, COUNT_VALUES[state_.bpfLayerCount]);
-  queue(50, state_.selectedCharacterModel ? 127 : 0);
+  queue(50, state_.selectedCharacterModel==1 ? 127 : state_.selectedCharacterModel==2 ? 64 : 0);
   queue(52, state_.pumpEnabled ? 127 : 0);
   queue(92,fx_.routes);
   queueResetMask();
@@ -143,6 +144,7 @@ void KickPerformance::restoreFrom(const ControllerState& in){
   clampRepeat(state_.looper,LOOP_DIVISIONS);
   if (state_.selectedFx >= FX_PAGES) state_.selectedFx = STUT;
   if (state_.bpfLayerCount > 3) state_.bpfLayerCount = 0;
+  if (state_.selectedCharacterModel > 2) state_.selectedCharacterModel = 0;
   if (state_.editedBpfLayer > 2) state_.editedBpfLayer = 0;
   for (uint8_t p = 0; p < PARAM_COUNT; ++p){
     uint8_t& v = position((Parameter)p);
@@ -238,9 +240,16 @@ void KickPerformance::buttonEdge(uint8_t button, bool pressed, uint32_t now){
         break;
       }
       case 4:
-        state_.selectedCharacterModel = !state_.selectedCharacterModel;
-        queue(50, state_.selectedCharacterModel ? 127 : 0);
+        {
+        const Parameter oldParameter=assignment(4);
+        const uint8_t liveAmount=position(oldParameter);
+        state_.selectedCharacterModel=uint8_t((state_.selectedCharacterModel+1u)%3u);
+        const Parameter newParameter=assignment(4);
+        position(newParameter)=liveAmount;
+        queue(PARAM_CC[newParameter],liveAmount);
+        queue(50, state_.selectedCharacterModel==1 ? 127 : state_.selectedCharacterModel==2 ? 64 : 0);
         reassign(4); break;
+        }
       case 5: break;
     }
   } else {
@@ -424,9 +433,13 @@ void KickPerformance::valueText(Parameter p, char* out, size_t size, bool compac
     if (v == 0) snprintf(out,size,"OFF");
     else frequencyText(out,size,frequency(p,v),compact);
   } else if (p == DECAY){
-    float ms = releaseMs(v);
-    if (ms < 1000) snprintf(out,size,compact ? "%.0fM" : "%.0f ms",ms);
-    else snprintf(out,size,compact ? "%.1fS" : "%.1f s",ms/1000.f);
+    if(v>=127)snprintf(out,size,"INF");
+    else if(v>=126)snprintf(out,size,"16 BEATS");
+    else {
+      float ms = kickdaisy::decaySeconds(v,renderedBpm_ ? renderedBpm_ : 120u) * 1000.f;
+      if (ms < 1000) snprintf(out,size,compact ? "%.0fM" : "%.0f ms",ms);
+      else snprintf(out,size,compact ? "%.1fS" : "%.1f s",ms/1000.f);
+    }
   } else if (p == TAIL && v >= 127){
     snprintf(out,size,"OPEN"); // fully up: no amp cut, DECAY sets the length
   } else if (p == TAIL){
@@ -467,7 +480,7 @@ void KickPerformance::drawOverview(Adafruit_SH1106G& d){
     } else if (k == 3){
       snprintf(title,sizeof(title),"BPF %u",state_.bpfLayerCount);
       snprintf(secondary,sizeof(secondary),"%sL%u",state_.bpfLayerCount ? "EDIT " : "NXT ",state_.editedBpfLayer+1);
-    } else if (k == 4) snprintf(title,sizeof(title),"%s",state_.selectedCharacterModel ? "TUBE" : "MACK");
+    } else if (k == 4) snprintf(title,sizeof(title),"%s",state_.selectedCharacterModel==1 ? "TUBE" : state_.selectedCharacterModel==2 ? "RAT" : "MACK");
     else {
       snprintf(title,sizeof(title),"SHAPE");
       snprintf(secondary,sizeof(secondary),"DEPTH");
@@ -570,11 +583,11 @@ void KickPerformance::drawVisualization(Adafruit_SH1106G& d, Parameter p){
     d.fillTriangle(cutoff-2,GRAPH_TOP,cutoff+2,GRAPH_TOP,cutoff,GRAPH_TOP+3,SH110X_WHITE);
     return;
   }
-  if (p == DELAY || p == REVERB || p == MACKIE || p == TUBE || p == BITCRUSH || p == EROSION){
+  if (p == DELAY || p == REVERB || p == MACKIE || p == TUBE || p == RAT || p == BITCRUSH || p == EROSION){
     d.drawRect(LEFT,GRAPH_TOP+4,RIGHT-LEFT+1,10,SH110X_WHITE);
     int w = (RIGHT-LEFT-2)*v/127;
     if (w) d.fillRect(LEFT+1,GRAPH_TOP+5,w,8,SH110X_WHITE);
-    if (p == MACKIE || p == TUBE){
+    if (p == MACKIE || p == TUBE || p == RAT){
       const uint8_t marks[] = {25,48,73};
       for (uint8_t m : marks){
         int px = LEFT+(RIGHT-LEFT)*m/100;
@@ -636,7 +649,7 @@ void KickPerformance::drawFocus(Adafruit_SH1106G& d, uint32_t bpm){
   else if (p == DECAY) snprintf(title,sizeof(title),"DECAY");
   else if (p == TAIL) snprintf(title,sizeof(title),"AMP ENV HOLD");
   else if (p <= BPF3) snprintf(title,sizeof(title),"BPF %u EDIT L%u",state_.bpfLayerCount,state_.editedBpfLayer+1);
-  else if (p == MACKIE || p == TUBE) snprintf(title,sizeof(title),"%s",p == MACKIE ? "MACKIE" : "TUBE");
+  else if (p == MACKIE || p == TUBE || p == RAT) snprintf(title,sizeof(title),"%s",p == MACKIE ? "MACKIE" : p == TUBE ? "TUBE" : "RAT");
   else snprintf(title,sizeof(title),"SHAPE");
   valueText(p,value,sizeof(value),false);
   if (p == STUT || p == LOOP){
@@ -667,10 +680,10 @@ void KickPerformance::drawFocus(Adafruit_SH1106G& d, uint32_t bpm){
   else if (p == TAIL){
     snprintf(footer,sizeof(footer),"A5 R20 GAP32 %s",state_.tailDelayEnabled ? "ON" : "OFF");
   } else if (p <= BPF3) snprintf(footer,sizeof(footer),"85Hz ------ 3.2kHz");
-  else if (p == MACKIE || p == TUBE){
+  else if (p == MACKIE || p == TUBE || p == RAT){
     unsigned pct = percent(v);
     snprintf(extra,sizeof(extra),"%s",v == 0 ? "DRY" : pct <= 25 ? "BASE DRIVE" : pct <= 48 ? "MID I" : pct < 73 ? "MID II" : "MID III");
-    snprintf(footer,sizeof(footer),"%s %u%%",p == MACKIE ? "TUBE" : "MACKIE",percent(p == MACKIE ? state_.tubeAmount : state_.mackieAmount));
+    snprintf(footer,sizeof(footer),"%s %u%%",p == MACKIE ? "TUBE" : p == TUBE ? "MACKIE" : state_.selectedCharacterModel==0 ? "TUBE" : state_.selectedCharacterModel==1 ? "RAT" : "MACK",percent(p == MACKIE ? state_.tubeAmount : p == TUBE ? state_.mackieAmount : ratAmount_));
   } else {
     snprintf(extra,sizeof(extra),"DEPTH %.1f ST",12.f*log2f(kickdaisy::shapeStartRatio(x)));
     snprintf(footer,sizeof(footer),"TIME: MENU1 SWEEP");

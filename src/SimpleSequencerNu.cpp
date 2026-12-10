@@ -523,7 +523,7 @@ void SimpleSequencer::syncAudioMachine(uint8_t ch){
   else if(sc){sendAcidCC(ch,96,screechLevel[ch]);sendAcidCC(ch,97,screechStyle[ch]);}
   else {sendAcidCC(ch,26,24);sendAcidCC(ch,27,45);sendAcidCC(ch,28,acidLevel[ch]);sendAcidCC(ch,30,acidModded[ch]?127:0);}
   for(uint8_t i=0;i<6;++i)sendAcidCC(ch,softsynth::FX_BASE+i,synthFx[ch][i]);
-  sendAcidCC(ch,softsynth::DIST_MODEL,synthMackie[ch]?127:0);
+  sendAcidCC(ch,softsynth::DIST_MODEL,synthDistModel[ch]==1?127:synthDistModel[ch]==2?64:0);
   sendAcidCC(ch,softsynth::SKITTER,skitterEnabled[ch]?skitterTiming[ch]+1:0);
 }
 
@@ -1112,7 +1112,7 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   if(i==0)kickGesture=0;       // step 1: temporary mute
   else if(i==1)kickGesture=1;  // step 2: random 140..800 Hz HPF
   else if(i==2)kickGesture=2;  // step 3: temporary +1 semitone
-  else if(i==3)kickGesture=4;  // step 4: temporary 40 ms decay
+  else if(i==3)kickGesture=4;  // step 4: temporary half of the configured decay
   if(kickGesture>=0){
     kickHeldButtonDown[(uint8_t)kickGesture]=true;
     pendingToggle[i]=false;heldStep=-1;
@@ -1423,8 +1423,8 @@ void SimpleSequencer::onPotButtonPress(uint8_t pot){
   // Knob 2 selects the distortion character from either the physical Menu 2
   // voice page or the synth FX page; its rotation remains the page parameter.
   if((activeMenu==6 || activeMenu==2) && synthMachine(selectedChannel) && pot==1){
-    synthMackie[selectedChannel]=!synthMackie[selectedChannel];
-    sendAcidCC(selectedChannel,softsynth::DIST_MODEL,synthMackie[selectedChannel]?127:0);
+    synthDistModel[selectedChannel]=uint8_t((synthDistModel[selectedChannel]+1u)%3u);
+    sendAcidCC(selectedChannel,softsynth::DIST_MODEL,synthDistModel[selectedChannel]==1?127:synthDistModel[selectedChannel]==2?64:0);
     lastTouchedPot=1;lastPotTouchMs=millis();return;
   }
   if (activeMenu == 4 && pot == 0){cycleAudioMachine(selectedChannel);return;}
@@ -5257,7 +5257,7 @@ void SimpleSequencer::drawSynthFxView(){
   display.setCursor(2,1);display.print("SYNTH FX  CH");display.print(outputMidiChannel(selectedChannel)+1);
   for(uint8_t i=0;i<6;++i){
     int x=2+(i%3)*43,y=i<3?15:39;
-    display.setCursor(x,y);display.print(i==1&&synthMackie[selectedChannel]?"MACK":labels[i]);
+    display.setCursor(x,y);display.print(i==1&&synthDistModel[selectedChannel]==1?"MACK":i==1&&synthDistModel[selectedChannel]==2?"RAT":labels[i]);
     display.setCursor(x,y+9);display.print(synthFx[selectedChannel][i]);
     display.drawRect(x,y+18,36,4,SH110X_WHITE);
     display.fillRect(x+1,y+19,(synthFx[selectedChannel][i]*34)/127,2,SH110X_WHITE);
@@ -5724,7 +5724,7 @@ void SimpleSequencer::drawOverview(){
     uint8_t focus=lastTouchedPot>=0?uint8_t(lastTouchedPot):0;
     uint8_t value=synthFx[ch][focus];
     display2.setTextSize(1);display2.setCursor(2,1);
-    display2.print(focus==1&&synthMackie[ch]?"MACKIE SEND":names[focus]);
+    display2.print(focus==1&&synthDistModel[ch]==1?"MACKIE SEND":focus==1&&synthDistModel[ch]==2?"RAT SEND":names[focus]);
     display2.setTextSize(2);display2.setCursor(2,14);display2.print(value);
     display2.setTextSize(1);display2.setCursor(2,53);
     if(focus==5)display2.print("FREQ FOLLOWS NOTE");
@@ -5767,7 +5767,7 @@ void SimpleSequencer::drawOverview(){
       display2.print(skitterEnabled[ch]?"SK ON ":"SK OFF ");
       display2.print(softsynth::SKITTER_TIMING[skitterTiming[ch]]);
       display2.print(" FN");
-    }else if(focus==1){display2.print("CLICK: ");display2.print(synthMackie[ch]?"MACKIE":"TUBE");}
+    }else if(focus==1){display2.print("CLICK: ");display2.print(synthDistModel[ch]==1?"MACKIE":synthDistModel[ch]==2?"RAT":"TUBE");}
     else if(h){display2.print(focus==4?"CLICK: OFF/4/8":focus==3?"FN: BAND MIX":focus==5?"FN: TRIM":"DCO > ENSEMBLE");}
     else if(sc){
       if(focus==2){display2.print("CLICK: ");display2.print(softsynth::SCREECH_STYLES[screechStyle[ch]]);}
