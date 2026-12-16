@@ -12,6 +12,7 @@
 #include "../include/KickShapeModel.h"
 #include "../include/RatDistortion.h"
 #include "effects/HeldFxEngine.h"
+#include "effects/KickBpfLfo.h"
 #include "../include/SoftSynthProtocol.h"
 
 using namespace daisy;
@@ -478,7 +479,8 @@ static constexpr uint8_t CC_KICK_TEMP_LEVEL = 66;
 static constexpr uint8_t CC_KICK_PERFORMANCE_HPF = 62;
 static constexpr uint8_t CC_KICK_TEMP_DECAY = 63;
 static constexpr uint8_t CC_KICK_DUB_ECHO = 65;
-static constexpr uint8_t CC_KICK_GROUND_MACHINE = 70;
+// Pad 13: held BPF LFO, one triangle sweep per bar on the in-path BPF.
+static constexpr uint8_t CC_KICK_BPF_LFO = 70;
 static volatile float bitcrush_target = 0.f;
 static constexpr uint8_t CC_EROSION_AMOUNT=38, CC_EROSION_FREQUENCY=39;
 static volatile float erosion_amount=0.f, erosion_frequency=64.f/127.f;
@@ -488,6 +490,7 @@ static volatile uint8_t fx_internal_routes=14;
 static ExternalPitchFx external_pitch_fx;
 static volatile float external_pitch_ratio=1.f;
 static heldfx::Control held_fx_control;
+static heldfx::KickBpfLfo kick_bpf_lfo;
 // Zero-initialized SDRAM storage; no large initialized-data image in FLASH.
 static heldfx::Engine DSY_SDRAM_BSS held_fx_engine;
 static uint16_t fx_bar_reset_mask=0;
@@ -589,8 +592,7 @@ static volatile float macro_fx_value_pump = 0.0f;
 static volatile bool kick_temp_mute_target = false;
 static volatile bool kick_temp_level_target = false;
 static volatile bool kick_dub_echo_target = false;
-static volatile bool kick_ground_machine_target = false;
-static volatile bool kick_ground_decay_override = false;
+static volatile bool kick_bpf_lfo_target = false;
 static float kick_temp_level_gain = 1.f;
 
 
@@ -1183,6 +1185,25 @@ static inline float BodyDecayCoefficient(float seconds)
 {
     return expf(-3.453877639f / (fmaxf(seconds, 0.0001f) * SAMPLE_RATE));
 }
+/* Pads 4 and 12 (CC63): each new hit ends at the back-menu PUNCH END (CC67,
+ * the tail gate's 40..150 ms map) whatever DECAY is set to, including the
+ * infinite hold. The strike keeps full level for the first 40% of PUNCH END,
+ * then one smooth exponential fall reaches -30 dB (re the hit's peak) at
+ * PUNCH END. */
+static constexpr float KICK_PUNCH_HOLD_FRACTION = 0.4f;
+// The body falls 30 dB over 64% of PUNCH END (it reaches -30 dB at 1.04x);
+// the strike peaks 1-3 dB above the body, so -30 dB below that peak lands
+// on PUNCH END (measured -3..+3% over SHAPE, DECAY and PUNCH END).
+static constexpr float KICK_PUNCH_FALL_FRACTION = 0.64f;
+static inline float KickPunchEndMs(float tail_start)
+{
+    return 40.0f + Clamp01Added(tail_start) * 110.0f;
+}
+// 0 when no override is held; read once per hit, so a ringing hit keeps it.
+static inline float KickPunchEndSeconds()
+{
+    return kick_temp_decay_active ? KickPunchEndMs(macro_tail_start) * .001f : 0.0f;
+}
 static inline float RaisedCosine01(float t)
 {
     return 0.5f - 0.5f * cosf(Clamp01Added(t) * PI);
@@ -1212,7 +1233,8 @@ struct KickVoice
     bool active = false;
     bool sustained = false;
     bool infinite_sustain = false;
-    float decay_scale = 1.0f;
+    float punch_end_seconds = 0.0f; // pads 4/12 override, latched per hit
+    uint32_t punch_hold_samples = 0;
     uint8_t decay_control = 255;
     uint16_t decay_bpm = 0;
     uint32_t age = 0;
@@ -1250,7 +1272,8 @@ struct KickVoice
         const float old_hz = instantaneous_hz;
         const float old_env = body_env;
         const float old_character = character_mix;
-        decay_scale = kick_temp_decay_active ? 0.5f : 1.0f;
+        punch_end_seconds = KickPunchEndSeconds();
+        punch_hold_samples = MsToSamples(punch_end_seconds * 1000.0f * KICK_PUNCH_HOLD_FRACTION);
         decay_control = 255;
         decay_bpm = 0;
         const float character = SmoothstepAdded(Clamp01Added(kick_shape) * 5.0f);
@@ -1270,7 +1293,7 @@ struct KickVoice
             instantaneous_hz = sustain_hz;
             character_mix = was_active ? old_character : 0.0f;
             body_env = was_active ? old_env : 1.0f;
-            infinite_sustain = macro_decay_target >= 0.99999f;
+            infinite_sustain = punch_end_seconds <= 0.0f && macro_decay_target >= 0.99999f;
             decay_coeff_target = decay_coeff = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(decay_seconds,.0212f,16.0f));
             sweep_start_ratio = sweep_peak_ratio = sweep_tail = 1.0f;
             tail_pitch_semitones = 0.0f;
@@ -1310,10 +1333,11 @@ struct KickVoice
     void Process(KickVoiceOut& o)
     {
         if(!active) return;
-        const float decay_value=Clamp01Added(macro_decay_target)*decay_scale;
+        const float decay_value=Clamp01Added(macro_decay_target);
         const uint8_t decay_cc=static_cast<uint8_t>(decay_value*127.f+0.5f);
         const uint16_t current_bpm=static_cast<uint16_t>(60000.0f/fmaxf(1.0f,perf_quarter_note_ms)+0.5f);
-        if(decay_cc!=decay_control || current_bpm!=decay_bpm){
+        // A PUNCH END hit ignores the live DECAY knob for its whole life.
+        if(punch_end_seconds<=0.0f && (decay_cc!=decay_control || current_bpm!=decay_bpm)){
             decay_control=decay_cc;decay_bpm=current_bpm;
             const float normalized=float(decay_cc)/127.f;
             const float seconds=MacroDecaySeconds(normalized);
@@ -1411,7 +1435,8 @@ struct KickVoice
         phase += frequency / SAMPLE_RATE;
         phase -= floorf(phase);
         if(age >= sweep_rise_samples) sweep_tail *= sweep_decay_coeff;
-        if(!infinite_sustain && age >= body_hold_samples)
+        if(!infinite_sustain &&
+           age >= (punch_end_seconds > 0.0f ? punch_hold_samples : body_hold_samples))
         {
             body_env *= decay_coeff;
         }
@@ -1446,9 +1471,11 @@ static float kick_sub_gain_smoothed = 1.0f;
 static void TriggerKickVoice(uint8_t velocity)
 {
     const bool continuous_bass = macro_kick_shape <= 0.000001f;
-    const float hit_decay = kick_ground_decay_override ? 0.323f
-        : (kick_temp_decay_active ? macro_decay_target*0.5f : macro_decay_target);
-    const float hit_decay_seconds = MacroDecaySeconds(hit_decay);
+    const float punch_end = KickPunchEndSeconds();
+    const float hit_decay = macro_decay_target;
+    const float hit_decay_seconds = punch_end > 0.0f
+        ? punch_end * KICK_PUNCH_FALL_FRACTION // T30 after the hold
+        : MacroDecaySeconds(hit_decay);
     // Keep the outgoing-hit handoff brief, then stop it so long-decay hits
     // cannot continue phasing against later notes.
     if(continuous_bass)
@@ -1479,7 +1506,7 @@ static void TriggerKickVoice(uint8_t velocity)
         macro_harmonics
     );
     kick_voice.SetDecay(hit_decay_seconds,
-                        !kick_temp_decay_active && hit_decay >= 0.99999f);
+                        punch_end <= 0.0f && hit_decay >= 0.99999f);
     kick_tail_pitch_pending = false;
 
     if(kick_overlay_voice.active){
@@ -1492,14 +1519,16 @@ static void TriggerKickVoice(uint8_t velocity)
     if(kick_overlay_mode){
         // The parallel hit is an independent one-shot even when SHAPE is at
         // its sustained-bass endpoint; never inherit a free-running phase.
+        const float overlay_decay_seconds = punch_end > 0.0f ? hit_decay_seconds
+            : MacroDecaySeconds(float(kick_overlay_decay)/127.f);
         kick_overlay_voice.Trigger(
             MidiNoteToFrequency(kick_overlay_note),
             float(kick_overlay_shape)/127.f,
             float(kick_overlay_sweep)/127.f,
-            MacroDecaySeconds(float(kick_overlay_decay)/127.f),
+            overlay_decay_seconds,
             64,0,macro_harmonics
         );
-        kick_overlay_voice.SetDecay(MacroDecaySeconds(float(kick_overlay_decay)/127.f));
+        kick_overlay_voice.SetDecay(overlay_decay_seconds);
         kick_overlay_attack_age=0;
     }else{
         // With no new layer, the previous overlay fades to silence over the
@@ -4230,69 +4259,153 @@ struct AddedDjHighpass
 };
 
 /* ============================================================
-   MACRO 4 — THREE INDEPENDENT MACKIE-MID BPF SENDS
+   MACRO 4 — THREE RESONANT BPF LAYERS IN THE KICK PATH
    ============================================================
 
-   The selected bands are true parallel band-pass channels. Each is tuned
-   independently, runs at full send, and all selected outputs are summed;
-   there is no serial filtering, averaging, or layer-count attenuation.
-   A Mackie 8-Bus sweep offers up to +15 dB of mid boost. That maximum
-   channel gain is applied to each band before the Mackie character stage.
+   Up to three cascaded resonant band boosts (Q 5, up to +24 dB each at
+   full CC56 gain) sit in the kick's own path, before the dry/character
+   split: they are audible with Mackie/Tube/RAT at zero and still feed the
+   character models. Each layer is a TPT state-variable bell, x + m1*band,
+   which is modulation-safe; its coefficients are recomputed at 1 kHz and
+   ramped per sample across each 1 ms, so sweeps and gain fades do not
+   zipper. A layer at 0 dB has m1 == 0 exactly; with all three there the
+   bank returns its input untouched (exact bypass for layer count 0).
    ============================================================ */
+struct MacroBpfBand
+{
+    float ic1 = 0.f, ic2 = 0.f;            // integrator states
+    float a1 = 0.f, a2 = 0.f, a3 = 0.f, m1 = 0.f;
+    float d1 = 0.f, d2 = 0.f, d3 = 0.f, dm = 0.f;
+    float t1 = 0.f, t2 = 0.f, t3 = 0.f, tm = 0.f;
+    void Clear(){ ic1 = ic2 = 0.f; }
+    void Target(float hz, float gain_db, float q, bool snap)
+    {
+        // tan() via sinf/cosf, which are already linked (tanf adds ~3 KB).
+        const float half_w = PI * ClampAdded(hz, 20.f, 0.45f * SAMPLE_RATE) / SAMPLE_RATE;
+        const float g = sinf(half_w) / cosf(half_w);
+        const float A = powf(10.f, gain_db / 40.f);
+        const float k = 1.f / (q * A);
+        t1 = 1.f / (1.f + g * (g + k)); t2 = g * t1; t3 = g * t2;
+        tm = gain_db == 0.f ? 0.f : k * (A * A - 1.f);
+        if(snap){ a1 = t1; a2 = t2; a3 = t3; m1 = tm; d1 = d2 = d3 = dm = 0.f; return; }
+        constexpr float inv = 1.f / 48.f;
+        d1 = (t1 - a1) * inv; d2 = (t2 - a2) * inv; d3 = (t3 - a3) * inv; dm = (tm - m1) * inv;
+    }
+    void Step(bool last)
+    {
+        if(last){ a1 = t1; a2 = t2; a3 = t3; m1 = tm; d1 = d2 = d3 = dm = 0.f; }
+        else { a1 += d1; a2 += d2; a3 += d3; m1 += dm; }
+    }
+    float Process(float x)
+    {
+        const float v3 = x - ic2;
+        const float v1 = a1 * ic1 + a2 * v3;
+        const float v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2.f * v1 - ic1;
+        ic2 = 2.f * v2 - ic2;
+        return x + m1 * v1;
+    }
+};
 struct MacroBpfBank
 {
-    Biquad drive_filters[3];
+    MacroBpfBand bands[3];
     float current_hz[3] = {330.f,700.f,1450.f};
     float configured_hz[3] = {};
     float current_gain_db[3] = {}, configured_gain_db[3] = {};
     unsigned update_samples = 0;
+    unsigned ramp_samples = 0;
     uint32_t coefficient_updates = 0;
-    static constexpr float MACKIE_MAX_MID_GAIN_DB = 15.f;
+    // Pad 13 LFO: >0 forces layer 1 to this fraction of full gain.
+    float lfo_gain = 0.f;
+    static constexpr float BPF_MAX_GAIN_DB = 24.f;
+    static constexpr float BPF_Q = 5.f;
+    float GainTarget(int i) const
+    {
+        if(i>=macro_bpf_layer_count_latched) return 0.f;
+        const float amount=(i==0 && lfo_gain>0.f)?lfo_gain:Clamp01Added(param_bpf_gain);
+        // Layers tuned within half an octave of an earlier layer would
+        // stack their boosts (+72 dB on one centre); they share it instead.
+        unsigned near=0;
+        for(int j=0;j<i;++j)
+        {
+            const float ratio=current_hz[i]/current_hz[j];
+            if(ratio>.70710678f && ratio<1.4142136f) ++near;
+        }
+        return BPF_MAX_GAIN_DB*amount/float((1+near)*(1+near));
+    }
+    // Starts settled on the current targets: no glide or ramp follows.
     void Reset()
     {
+        for(int i=0;i<3;++i)current_hz[i]=configured_hz[i]=macro_bpf_target_hz[i];
         for(int i=0;i<3;++i)
         {
-            drive_filters[i].Reset();
-            current_hz[i]=macro_bpf_target_hz[i];
-            current_gain_db[i]=configured_gain_db[i]=0.f;
+            bands[i].Clear();
+            current_gain_db[i]=configured_gain_db[i]=GainTarget(i);
+            bands[i].Target(current_hz[i],current_gain_db[i],BPF_Q,true);
         }
+        ramp_samples=0;
         Update(48);
+    }
+    bool Bypassed() const
+    {
+        return ramp_samples==0 && bands[0].m1==0.f && bands[1].m1==0.f && bands[2].m1==0.f;
     }
     void Update(unsigned samples=8)
     {
         update_samples += samples;
         if(update_samples < 48) return; // 1 kHz control rate, not 6 kHz
         update_samples = 0;
+        if(ramp_samples)
+        {
+            // Only reachable with block sizes that do not divide 48.
+            for(MacroBpfBand& band:bands)band.Step(true);
+            ramp_samples=0;
+        }
+        bool changed=false;
         for(int i=0;i<3;++i)
         {
             float target=macro_bpf_target_hz[i];
             current_hz[i]+=(target-current_hz[i])*.18126925f; // 5 ms
             if(fabsf(target-current_hz[i]) < target*.0001f) current_hz[i]=target;
-            float gain_target=i<macro_bpf_layer_count_latched
-                ? MACKIE_MAX_MID_GAIN_DB*Clamp01Added(param_bpf_gain) : 0.f;
-            current_gain_db[i]+=(gain_target-current_gain_db[i])*.04877058f; // 20 ms
+            const float gain_target=GainTarget(i);
+            // 2 ms: a layer change latched at Note-On reaches this hit's
+            // strike; the per-sample coefficient ramp keeps it click-free.
+            current_gain_db[i]+=(gain_target-current_gain_db[i])*.39346934f;
             if(fabsf(gain_target-current_gain_db[i])<.001f)current_gain_db[i]=gain_target;
             if(fabsf(current_hz[i]-configured_hz[i])<current_hz[i]*.0001f &&
                fabsf(current_gain_db[i]-configured_gain_db[i])<.001f)continue;
-            // Broad two-octave peaking EQ, like a mixer sweep mid, not a
-            // narrow resonator. Cascaded bell boosts avoid parallel BPF phase
-            // cancellation while preserving the old three-frequency UI.
-            drive_filters[i].SetPeak(current_hz[i],current_gain_db[i]);
+            bands[i].Target(current_hz[i],current_gain_db[i],BPF_Q,false);
             configured_hz[i]=current_hz[i];
             configured_gain_db[i]=current_gain_db[i];
             ++coefficient_updates;
+            changed=true;
         }
+        // Bands that did not change carry zero increments through the ramp.
+        if(changed) ramp_samples=48;
     }
-    float ProcessDriveFeed(float input)
+    float Process(float input)
     {
+        if(Bypassed())
+        {
+            // Exact bypass; states restart from rest when a layer fades in.
+            for(MacroBpfBand& band:bands)band.Clear();
+            return input;
+        }
         float shaped=input;
+        const bool ramping=ramp_samples>0;
+        const bool last=ramp_samples==1;
         for(int i=0;i<3;++i)
         {
-            // Run every section continuously; its gain slews to/from unity.
-            shaped=drive_filters[i].Process(shaped);
+            if(ramping)bands[i].Step(last);
+            shaped=bands[i].Process(shaped);
         }
-        return isfinite(shaped) ? shaped : input;
+        if(ramping)--ramp_samples;
+        if(isfinite(shaped)) return shaped;
+        for(MacroBpfBand& band:bands)band.Clear();
+        return input;
     }
+    // Retained name for older analysis probes.
+    float ProcessDriveFeed(float input){ return Process(input); }
 };
 static MacroBpfBank macro_bpf_bank;
 
@@ -6678,8 +6791,8 @@ static bool HandleSixMacroCC(
             kick_dub_echo_target=value>=64;
             return true;
 
-        case CC_KICK_GROUND_MACHINE:
-            kick_ground_machine_target=value>=64;
+        case CC_KICK_BPF_LFO:
+            kick_bpf_lfo_target=value>=64;
             return true;
 
         case CC_KICK_PERFORMANCE_HPF:
@@ -7188,6 +7301,18 @@ static void ProcessMidiByte(uint8_t byte)
 
 
     /*
+     * CONTINUE: resume without resetting the grid. The pulse count kept
+     * its position at Stop, so the next clock carries on from there.
+     */
+    if(byte == 0xFB)
+    {
+        midi_running = true;
+        hw.SetLed(true);
+        return;
+    }
+
+
+    /*
      * STOP
      */
     if(byte == 0xFC)
@@ -7300,8 +7425,11 @@ static void ProcessMidiByte(uint8_t byte)
             now;
 
 
-        perf_clock_pulse_count++;
-        if(midi_running && perf_clock_pulse_count%96==0 && fx_bar_reset_mask){
+        // Start resets the count to 0; per the MIDI spec the first clock
+        // after Start IS the downbeat, so test the index of this clock
+        // (0, 24, 48...) before counting it: beats land on F8 #1, #25, #49.
+        const uint32_t pulse_index = perf_clock_pulse_count++;
+        if(midi_running && pulse_index%96==0 && fx_bar_reset_mask){
             const uint16_t resets=fx_bar_reset_mask;fx_bar_reset_mask=0;
             const uint8_t cc[]={30,31,32,33,34,35,36,37,38,93};
             for(uint8_t i=0;i<10;++i)if(resets&(1u<<i))HandleSixMacroCC(cc[i],i==9?64:0);
@@ -7310,7 +7438,7 @@ static void ProcessMidiByte(uint8_t byte)
 
         if(
             (
-                perf_clock_pulse_count %
+                pulse_index %
                 6
             ) == 0
         )
@@ -7322,7 +7450,7 @@ static void ProcessMidiByte(uint8_t byte)
 
         if(
             (
-                perf_clock_pulse_count %
+                pulse_index %
                 24
             ) == 0
         )
@@ -7548,23 +7676,6 @@ static void AudioCallback(
     static float compressor_output_level = 0.0f;
     static float compressor_makeup = 1.0f;
     static float raw_bpf_gain_smooth = 0.70f;
-    // 0 idle, 1 crackle, 2 dead-air pause, 3 held scream, 4 release tail.
-    static uint8_t ground_machine_stage = 0;
-    static uint32_t ground_machine_stage_samples = 0;
-    static float ground_machine_sine = 0.0f;
-    static float ground_machine_cosine = 1.0f;
-    static float ground_machine_osc_phase = 0.0f;
-    static float ground_machine_scream_gain = 0.0f;
-    static float ground_machine_kick_gain = 1.0f;
-    static float ground_machine_kick_detector = 0.0f;
-    static float ground_machine_comp_level = 0.0f;
-    static bool ground_machine_kick_started = false;
-    static bool ground_machine_scream_started = false;
-    static uint32_t ground_machine_rng = 0x9173a5c1u;
-    static float ground_feedback[32] = {};
-    static uint8_t ground_feedback_pos = 0;
-    static float ground_fb_dc_x = 0.0f, ground_fb_dc_y = 0.0f;   // feedback DC blocker
-    static float ground_out_dc_x = 0.0f, ground_out_dc_y = 0.0f; // output DC blocker
     if(external_kick_mode_target && !raw_was_external)
     {
         kick_voice.Reset();
@@ -7588,32 +7699,55 @@ static void AudioCallback(
     if(held_fx_engine.ratchetTrigger || held_fx_engine.retriggerTrigger)
         kick_trigger_pending = true;
 
-    // Step 9 re-rolls the BPF on each clocked retrigger; it does not capture audio.
+    // Pad 9 holds a random three-layer BPF; pad 13 sweeps one full-gain band
+    // once per bar. Both borrow the Menu 2 BPF and restore it on release.
+    // Pad 13 wins while both are held; pad 9's bands return when 13 lifts.
+    constexpr float BPF_LFO_GAIN = 1.0f; // fraction of the +24 dB maximum
     static bool raw_kick_bpf_override = false;
     static uint8_t raw_kick_bpf_saved_count = 0;
     static float raw_kick_bpf_saved_hz[3] = {};
-    const bool raw_held_kick_bpf = held_fx_engine.KickBpfForKick(kick_trigger_pending);
-    if(held_fx_engine.KickBpfEngaged() && !raw_kick_bpf_override)
+    static bool bpf_lfo_was_on = false;
+    const uint32_t clock_pulses = perf_clock_pulse_count;
+    const float beat_offset = clock_pulses
+        ? float((clock_pulses - 1u) % 24u) / 24.0f : 0.0f;
+    const bool bpf_lfo_on = kick_bpf_lfo.Advance(kick_bpf_lfo_target,
+        midi_running, kick_trigger_pending, quarter_edge, beat_offset,
+        perf_quarter_note_ms * 0.001f, static_cast<unsigned>(size), SAMPLE_RATE);
+    const bool raw_held_kick_bpf =
+        held_fx_engine.KickBpfForKick(kick_trigger_pending) && !bpf_lfo_on;
+    const bool raw_bpf_engaged = held_fx_engine.KickBpfEngaged() || bpf_lfo_on;
+    if(raw_bpf_engaged && !raw_kick_bpf_override)
     {
         raw_kick_bpf_saved_count = macro_bpf_layer_count;
         for(int band = 0; band < 3; ++band)
             raw_kick_bpf_saved_hz[band] = macro_bpf_target_hz[band];
         raw_kick_bpf_override = true;
     }
-    else if(!held_fx_engine.KickBpfEngaged() && raw_kick_bpf_override)
+    else if(!raw_bpf_engaged && raw_kick_bpf_override)
     {
         macro_bpf_layer_count = raw_kick_bpf_saved_count;
+        macro_bpf_layer_count_latched = raw_kick_bpf_saved_count;
         for(int band = 0; band < 3; ++band)
             macro_bpf_target_hz[band] = raw_kick_bpf_saved_hz[band];
         raw_kick_bpf_override = false;
     }
-    if(raw_held_kick_bpf)
+    macro_bpf_bank.lfo_gain = bpf_lfo_on ? BPF_LFO_GAIN : 0.0f;
+    if(bpf_lfo_on)
+    {
+        macro_bpf_layer_count = 1;
+        macro_bpf_layer_count_latched = 1;
+        macro_bpf_target_hz[0] = kick_bpf_lfo.hz;
+    }
+    else if(raw_held_kick_bpf ||
+            (bpf_lfo_was_on && raw_bpf_engaged && held_fx_engine.kickBpfSet))
     {
         macro_bpf_layer_count = 3;
+        if(!raw_held_kick_bpf) macro_bpf_layer_count_latched = 3;
         for(int band = 0; band < 3; ++band)
             macro_bpf_target_hz[band] = held_fx_engine.kickBpfHz[band];
     }
-    if(external_kick_mode_target && !held_fx_engine.KickBpfEngaged())
+    bpf_lfo_was_on = bpf_lfo_on;
+    if(external_kick_mode_target && !raw_bpf_engaged)
         macro_bpf_layer_count_latched = macro_bpf_layer_count;
 
     if(quarter_edge)
@@ -7631,27 +7765,6 @@ static void AudioCallback(
     if(kick_trigger_pending)
     {
         kick_trigger_pending = false;
-        if(kick_ground_machine_target && ground_machine_stage!=1 &&
-           ground_machine_stage!=2 && ground_machine_stage!=3)
-        {
-            ground_machine_stage = 1;
-            ground_machine_stage_samples = 0;
-            ground_machine_scream_gain = 0.0f;
-            ground_machine_kick_gain = 0.0f;
-            ground_machine_kick_started = false;
-            ground_machine_scream_started = false;
-            kick_voice.active=false;kick_voice_previous.active=false;
-        }
-        else if(!kick_ground_machine_target && ground_machine_stage!=0 &&
-                ground_machine_stage!=4)
-        {
-            ground_machine_stage = 4;
-            ground_machine_stage_samples = 0;
-        }
-        if(ground_machine_stage==3 && kick_ground_machine_target &&
-           ground_machine_stage_samples>=uint32_t(4.0f*SAMPLE_RATE))
-            ground_machine_kick_started = true;
-        kick_ground_decay_override = ground_machine_stage==3 && ground_machine_kick_started;
         if(reverse_disable_pending)
         {
             reverse_bass_enabled = false;
@@ -7678,10 +7791,7 @@ static void AudioCallback(
         // Pad 1 suppresses each new generated hit at its trigger boundary.
         // Keep the existing voice/tails running so muting a hit never chops
         // the decay that was already in progress.
-        const bool suppress_new_hit = (kick_temp_mute_target ||
-                                       ground_machine_stage==1 ||
-                                       ground_machine_stage==2 ||
-                                       (ground_machine_stage==3 && !ground_machine_kick_started)) &&
+        const bool suppress_new_hit = kick_temp_mute_target &&
                                       !external_kick_mode_target;
         // The restored Tube return notches out this hit's fundamental.
         macro_character_processor.SetFundamental(kick_frequency);
@@ -7703,16 +7813,6 @@ static void AudioCallback(
             amp_hold_open_for_hit = hold_cc >= 127 ||
                 kick_temp_decay_active || macro_decay_target >= 126.f/127.f;
         }
-    }
-
-    // A released GROUND SCREAM normally fades from the next kick. With the
-    // transport stopped there is no next kick, so fade it straight away
-    // instead of leaving a full-level roar running.
-    if(!kick_ground_machine_target && !midi_running &&
-       ground_machine_stage>=1 && ground_machine_stage<=3)
-    {
-        ground_machine_stage = 4;
-        ground_machine_stage_samples = 0;
     }
 
     raw_bpf_gain_smooth +=
@@ -7771,10 +7871,12 @@ static void AudioCallback(
                     (external_pumped - voice.punch) * external_kick_mode_mix;
         if(!std::isfinite(raw)) raw = 0.0f;
 
-        /* BPF changes only the character send; the fundamental stays dry. */
-        float dry = clean_alignment.Process(raw);
-        float character_send = macro_bpf_bank.ProcessDriveFeed(raw);
-        float output_sample = macro_character_processor.ProcessWet(dry, character_send);
+        /* The resonant BPF is in the kick's own path, ahead of the dry /
+         * character split: audible with the character at zero, and still
+         * driven into Mackie/Tube/RAT. */
+        const float banded = macro_bpf_bank.Process(raw);
+        float dry = clean_alignment.Process(banded);
+        float output_sample = macro_character_processor.ProcessWet(dry, banded);
 
         output_sample = held_fx_engine.ProcessKick(output_sample);
         output_sample = macro_whole_kick_reverse.Process(output_sample);
@@ -7789,11 +7891,10 @@ static void AudioCallback(
         if(raw_kick_age_samples != UINT32_MAX && tail_enable_smooth > 0.5f)
         {
             const float age = static_cast<float>(raw_kick_age_samples) / SAMPLE_RATE;
-            // Map the full control to the audible 0..200 ms range. Preserve
-            // the established centre setting (CC64 = 130 ms), with finer
-            // resolution throughout the useful range.
+            // PUNCH END (CC67) maps to 40..150 ms, the same map as the
+            // Teensy display and the pad 4/12 decay override.
             const float tail_start_value = tail_start_smooth * 127.0f;
-            const float start_ms = 40.0f + tail_start_value * (60.0f / 127.0f);
+            const float start_ms = 40.0f + tail_start_value * (110.0f / 127.0f);
             const float start_seconds = start_ms * 0.001f;
             const float elapsed = age - start_seconds;
             const float edge = kick_cutoff_enabled
@@ -7844,111 +7945,6 @@ static void AudioCallback(
         output_sample = kick_reverb.Process(output_sample,kick_reverb_amount,dub_echo_active,
                                             !external_kick_mode_target);
         output_sample = kick_performance_hpf.Process(output_sample);
-        float ground = 0.0f;
-        const bool ground_transition = ground_machine_stage==1 || ground_machine_stage==2;
-        if(ground_machine_stage!=0)
-        {
-            ++ground_machine_stage_samples;
-            const float old_sine=ground_machine_sine;
-            ground_machine_sine=old_sine*0.9999786f+ground_machine_cosine*0.0065449f;
-            ground_machine_cosine=ground_machine_cosine*0.9999786f-old_sine*0.0065449f;
-            ground_machine_osc_phase+=50.0f/SAMPLE_RATE;
-            if(ground_machine_osc_phase>=1.0f)ground_machine_osc_phase-=1.0f;
-            if(ground_machine_stage==1)
-            {
-                // Brief sharp static crackle, isolated from the old kick tail.
-                ground_machine_rng ^= ground_machine_rng << 13;
-                ground_machine_rng ^= ground_machine_rng >> 17;
-                ground_machine_rng ^= ground_machine_rng << 5;
-                const float noise=float(int32_t(ground_machine_rng))/2147483648.0f;
-                ground=ClampAdded(5.0f*(noise*.22f+ground_machine_sine*.42f),-1.0f,1.0f);
-                if(ground_machine_stage_samples>=uint32_t(SAMPLE_RATE*.012f))
-                { ground_machine_stage=2;ground_machine_stage_samples=0; }
-            }
-            else if(ground_machine_stage==2)
-            {
-                // A full half-second break before the electrical scream.
-                ground=0.0f;
-                if(ground_machine_stage_samples>=uint32_t(SAMPLE_RATE*.5f))
-                {
-                    ground_machine_stage=3;ground_machine_stage_samples=0;
-                    ground_machine_kick_gain=0.0f;ground_machine_kick_started=false;
-                    ground_machine_scream_started=true;
-                    ground_machine_comp_level=0.0f;
-                    kick_ground_decay_override=true;
-                    for(uint8_t j=0;j<32;++j)ground_feedback[j]=0.0f;
-                    ground_feedback_pos=0;
-                }
-            }
-            else if(ground_machine_stage==3 || ground_machine_stage==4)
-            {
-                const uint8_t read=uint8_t((ground_feedback_pos+1u)&31u);
-                const float feedback=ground_feedback[read];
-                const float decay=ground_machine_stage==4
-                    ? SmoothstepAdded(1.0f-fminf(1.0f,float(ground_machine_stage_samples)/(0.8f*SAMPLE_RATE)))
-                    : 1.0f;
-                // A 50 Hz saw contains the 50/100/150/200 Hz mains harmonics
-                // through the bright upper range. Resonant feedback and hard
-                // clipping turn it into a loud, metallic electrical roar.
-                const float saw=2.0f*ground_machine_osc_phase-1.0f;
-                ground_machine_rng ^= ground_machine_rng << 13;
-                ground_machine_rng ^= ground_machine_rng >> 17;
-                ground_machine_rng ^= ground_machine_rng << 5;
-                const float fuzz=float(int32_t(ground_machine_rng))/2147483648.0f*.025f;
-                const float mains=saw*.72f+ground_machine_sine*.22f+fuzz;
-                const float detector=fabsf(mains);
-                ground_machine_comp_level+=(detector-ground_machine_comp_level)*
-                    (detector>ground_machine_comp_level?.025f:.00025f);
-                // Near-infinite compression with strong makeup, followed by
-                // a hard drive ceiling: the scream stays full and aggressive.
-                const float comp_gain=ClampAdded(.96f/(ground_machine_comp_level+.001f),.25f,8.0f);
-                // The mains tone is hard-clipped on its own; the feedback is
-                // added AFTER the clipper with no DC and a loop gain below 1.
-                // (Feeding it back into the x8 drive gave a loop gain of ~16,
-                // which latched the output at +1: a DC offset with clicks.)
-                const float driven=ClampAdded(mains*comp_gain*8.0f,-1.0f,1.0f);
-                const float fb_hp=feedback-ground_fb_dc_x+.99673f*ground_fb_dc_y; // ~25 Hz
-                ground_fb_dc_x=feedback;ground_fb_dc_y=fb_hp;
-                const float feedback_gain=(1.08f-.30f*(1.0f-decay))*.80f;     // 0.86 -> 0.62
-                ground=ClampAdded(driven*.55f+fb_hp*feedback_gain,-1.0f,1.0f);
-                ground_feedback[ground_feedback_pos]=ground;
-                ground_feedback_pos=uint8_t((ground_feedback_pos+1u)&31u);
-                ground_machine_scream_gain=ground_machine_scream_started?decay:0.0f;
-                if(ground_machine_stage==4 && ground_machine_stage_samples>=uint32_t(SAMPLE_RATE*.8f))
-                {
-                    ground_machine_stage=0;ground_machine_stage_samples=0;
-                    ground_machine_scream_gain=0.0f;ground_machine_kick_gain=1.0f;
-                    ground_machine_scream_started=false;
-                    kick_ground_decay_override=false;
-                }
-            }
-        }
-        if(ground_transition) output_sample=0.0f;
-        if(ground_machine_stage==1 || ground_machine_stage==2)
-            ground_machine_kick_gain=0.0f;
-        else if(ground_machine_stage==3)
-        {
-            if(ground_machine_kick_started)
-                ground_machine_kick_gain=fminf(1.0f,ground_machine_kick_gain+1.0f/(4.0f*SAMPLE_RATE));
-            else ground_machine_kick_gain=0.0f;
-        }
-        else if(ground_machine_stage==4)
-            ground_machine_kick_gain=fminf(1.0f,ground_machine_kick_gain+1.0f/(2.0f*SAMPLE_RATE));
-        else ground_machine_kick_gain=1.0f;
-        const float kick_level=fabsf(output_sample);
-        ground_machine_kick_detector+=(kick_level-ground_machine_kick_detector)*
-            (kick_level>ground_machine_kick_detector?.012f:.00022f);
-        const float scream_duck=ground_machine_stage>=3
-            ?1.0f-.85f*Clamp01Added(ground_machine_kick_detector*2.5f):1.0f;
-        // Send the saturated SFX almost at full scale; only the kick sidechain
-        // and release envelope pull it down. The final output ceiling protects
-        // the converter while preserving the dense, overdriven level.
-        // Output DC blocker. Scream level (was .96, close to full scale on
-        // top of the kick; .60 was still too loud on hardware): .35, ~-5 dB.
-        constexpr float GROUND_SCREAM_LEVEL=.35f;
-        const float ground_ac=ground-ground_out_dc_x+.99673f*ground_out_dc_y;
-        ground_out_dc_x=ground;ground_out_dc_y=ground_ac;
-        const float ground_scream_output=ground_ac*ground_machine_scream_gain*scream_duck*GROUND_SCREAM_LEVEL;
         const float level_target=(kick_temp_level_target && !external_kick_mode_target)?.12f:1.f;
         const float level_step=(level_target<kick_temp_level_gain)
             ?(.88f/(2.0f*SAMPLE_RATE))   // two-second fade down
@@ -8016,12 +8012,9 @@ static void AudioCallback(
         }
         else
             compressor_makeup += (1.0f - compressor_makeup) * 0.001f;
-        output_sample*=ground_machine_kick_gain;
-        output_sample+=ground_scream_output;
         // EXT IN remains a live passthrough when EXT KICK is off. Its pump is
         // the same clocked sidechain, but no kick-only FX touches this lane.
-        output_sample += external_pumped * (1.0f - external_kick_mode_mix) *
-                         (ground_transition?0.0f:1.0f);
+        output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
         output_sample = OutputCeiling(output_sample);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;

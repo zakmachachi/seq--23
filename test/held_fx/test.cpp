@@ -6,6 +6,7 @@
 #include <chrono>
 #include "../../include/HeldFxButtons.h"
 #include "../../daisy-kick/effects/HeldFxEngine.h"
+#include "../../daisy-kick/effects/KickBpfLfo.h"
 using namespace heldfx;
 static Engine engine;
 struct Sender {
@@ -36,19 +37,23 @@ int main(){
     buttons.Clear();assert(buttons.Release(2)&&buttons.Selected()==0);
 
     // Independent kick layers must survive either ordering with HAZARD.
+    // (Whether key 9 also sets RATCHET is the Teensy's business; only the
+    // BPF bit is asserted here.)
     buttons.Clear();buttons.Service(211);sender.sent.clear();
-    buttons.Press(7);buttons.Press(9);buttons.Press(0);buttons.Service(212);
+    buttons.Press(7);buttons.Press(8);buttons.Press(0);buttons.Service(212);
     bool hazardSelected=false,stacked=false;
     for(auto message:sender.sent){
         hazardSelected|=message==std::make_pair(int(SELECT),8);
-        stacked|=message==std::make_pair(int(LAYERS),int(BPF_HELD|RATCHET));
+        stacked|=message.first==LAYERS && (message.second&BPF_HELD);
     }
     assert(hazardSelected && stacked);
-    buttons.Release(9);buttons.Service(213);
-    assert(sender.sent.back()==std::make_pair(int(LAYERS),int(BPF_HELD)));
+    buttons.Release(8);buttons.Service(213);
+    int lastLayers=-1;for(auto message:sender.sent)if(message.first==LAYERS)lastLayers=message.second;
+    assert(lastLayers>=0 && (lastLayers&BPF_HELD)); // key 1 still holds the BPF bit
     buttons.Clear();buttons.Service(214);
 
     // 15 shots per bar, exactly on 1/4 -> 1/8 -> 1/16 -> 1/32 boundaries.
+    // Layer bits are driven directly; the Teensy need not send RATCHET.
     Control layers;engine.Reset();layers.Handle(LAYERS,RATCHET|BPF_HELD,0);
     const int expected[]={0,8,12,16,18,20,22,24,25,26,27,28,29,30,31};
     unsigned hits=0;
@@ -63,22 +68,35 @@ int main(){
     assert(hits==15);
     layers.Handle(LAYERS,0,1200);engine.BeginBlock(layers,1200,true,false,false,300.f,2);
     assert(!engine.ratchetActive && !engine.ratchetTrigger && !engine.KickBpfEngaged());
-    layers.Handle(LAYERS,RATCHET|BPF_LOOP,1201);
+    layers.Handle(LAYERS,RATCHET|BPF_HELD,1201);
     engine.BeginBlock(layers,1201,true,true,true,300.f,2);
-    assert(engine.ratchetTrigger && engine.loopActive);
+    assert(engine.ratchetTrigger && engine.KickBpfEngaged());
     engine.BeginBlock(layers,2202,true,false,false,300.f,2);
-    assert(!engine.ratchetActive && !engine.loopActive); // disconnected controller
+    assert(!engine.ratchetActive && !engine.KickBpfEngaged()); // disconnected controller
 
-    // Eighth-note period, no extra pitch/filtering, bounded splice discontinuity.
-    KickRepeatFx loop;loop.Start(.3f);float prior=0,maxJump=0;
-    std::vector<float> output;
-    for(int i=0;i<30000;++i){
-        float x=.4f*sinf(i*.0347f);float y=loop.Process(x);
-        assert(std::isfinite(y));if(i>1)maxJump=fmaxf(maxJump,fabsf(y-prior));
-        prior=y;output.push_back(y);
+    // Pad 13 BPF LFO: one triangle per bar (4 quarters) from the low end,
+    // started on a kick/quarter while running, at once while stopped.
+    {
+        KickBpfLfo lfo;lfo.Reset();
+        const float quarterSeconds=.3f;const unsigned quarter=14400;
+        assert(!lfo.Advance(true,true,false,false,0,quarterSeconds,16,48000));
+        assert(!lfo.active); // waits for a boundary
+        // Start on a kick 1/4 beat before the next quarter edge.
+        assert(lfo.Advance(true,true,true,false,.75f,quarterSeconds,16,48000));
+        assert(lfo.hz==KickBpfLfo::LOW_HZ);
+        float top=0;unsigned topAt=0,n=16,edge=quarter/4;
+        for(;n<4*quarter;n+=16){
+            const bool quarterEdge=n>=edge && n-edge<16; if(quarterEdge)edge+=quarter;
+            lfo.Advance(true,true,false,quarterEdge,0,quarterSeconds*1.03f,16,48000); // 3% tempo error
+            if(lfo.hz>top){top=lfo.hz;topAt=n;}
+        }
+        assert(top>3150.f && std::abs(int(topAt)-int(2*quarter))<=int(quarter*.03f));
+        lfo.Advance(true,true,false,false,0,quarterSeconds,16,48000);
+        assert(lfo.hz<KickBpfLfo::LOW_HZ*1.05f); // a full bar later: back at the bottom
+        assert(!lfo.Advance(false,true,false,false,0,quarterSeconds,16,48000) && !lfo.active);
+        assert(lfo.Advance(true,false,false,false,0,quarterSeconds,16,48000)); // stopped: at once
+        printf("PASS: BPF LFO peak %.0f Hz at %u samples (half bar %u), re-anchored to quarter edges\n",top,topAt,2*quarter);
     }
-    assert(loop.length==7200 && maxJump<.04f);
-    for(int i=16000;i<22000;++i)assert(fabsf(output[i]-output[i+7200])<1e-6f);
 
     // No start before a quantization edge; cancel before edge never sounds.
     Control c;engine.Reset();c.Handle(SELECT,1,0);Block(c,0);

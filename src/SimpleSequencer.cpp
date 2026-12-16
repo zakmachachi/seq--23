@@ -1207,7 +1207,7 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   if(i==0)kickGesture=0;       // step 1: temporary mute
   else if(i==1)kickGesture=1;  // step 2: random 140..800 Hz HPF
   else if(i==2)kickGesture=2;  // step 3: temporary +1 semitone
-  else if(i==3)kickGesture=4;  // step 4: temporary half of the configured decay
+  else if(i==3)kickGesture=4;  // step 4: new hits end at PUNCH END
   if(!kickPads)kickGesture=-1;
   if(kickGesture>=0){
     kickHeldButtonDown[(uint8_t)kickGesture]=true;
@@ -1222,8 +1222,8 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     pendingToggle[i]=false;heldStep=-1;return;
   }
   if(kickPads && i==12){
-    // Step 13: GROUND SCREAM on the Kick Seed while held.
-    kickScreamHeld=true;kickPadClaimMask|=(uint16_t)(1u<<i);
+    // Step 13: BPF LFO on the Kick Seed while held.
+    kickBpfLfoHeld=true;kickPadClaimMask|=(uint16_t)(1u<<i);
     pendingToggle[i]=false;heldStep=-1;return;
   }
   if(i==4&&synthMachine(selectedChannel)&&!stepKickMode){
@@ -1356,8 +1356,8 @@ void SimpleSequencer::onKeyRelease(uint8_t row, uint8_t col){
     return;
   }
   if(claimed && i==11){pendingToggle[i]=false;return;}
-  if(claimed && i==12&&kickScreamHeld){
-    kickScreamHeld=false;pendingToggle[i]=false; // serviceKickPadOverrides() sends the release
+  if(claimed && i==12&&kickBpfLfoHeld){
+    kickBpfLfoHeld=false;pendingToggle[i]=false; // serviceKickPadOverrides() sends the release
     return;
   }
   if(i<16&&(kickProgressionOwnedMask&(1u<<i))){
@@ -6014,10 +6014,11 @@ void SimpleSequencer::drawKickShapeView(){
   oledFlush(display2);
 }
 
-// ── Momentary kick pads (6 REVERSE, 8 DRIVE, 13 GROUND SCREAM) ────────────
-// Sent from the foreground on change; the Seed applies reverse and the scream
-// at its next kick, drive immediately (smoothed). Unsent changes retry on the
-// next loop pass when the MIDI queue has room.
+// ── Momentary kick pads (6 REVERSE, 8 DRIVE, 13 BPF LFO) ──────────────────
+// Sent from the foreground on change; the Seed applies reverse at its next
+// kick, the BPF LFO at its next kick or quarter, drive immediately
+// (smoothed). Unsent changes retry on the next loop pass when the MIDI queue
+// has room.
 void SimpleSequencer::serviceKickPadOverrides(){
   const uint8_t status=0xB0|softsynth::KICK_CHANNEL;
   const KickPerformance::ControllerState& ks=kickPerformance.state();
@@ -6045,10 +6046,10 @@ void SimpleSequencer::serviceKickPadOverrides(){
     if(midiSendMessage(status,kickPadDriveCC,user,true)){kickPadDriveSent=255;kickPadDriveUserSeen=255;}
   }
 
-  // Step 13: ground scream while held.
-  if(kickScreamHeld!=kickScreamSent &&
-     midiSendMessage(status,heldfx::KICK_GROUND_MACHINE,kickScreamHeld?127:0,true))
-    kickScreamSent=kickScreamHeld;
+  // Step 13: BPF LFO while held.
+  if(kickBpfLfoHeld!=kickBpfLfoSent &&
+     midiSendMessage(status,heldfx::KICK_BPF_LFO,kickBpfLfoHeld?127:0,true))
+    kickBpfLfoSent=kickBpfLfoHeld;
 }
 
 // ── Kick pad feedback on screen 2 ─────────────────────────────────────────
@@ -6077,12 +6078,12 @@ void SimpleSequencer::drawKickPadOverlay(uint32_t now){
   struct PadText{const char* name; const char* what;};
   static const PadText PADS[16]={
     {"MUTE","new hits muted"},        {"RANDOM HPF","140-800 Hz per hold"},
-    {"PITCH +1","up one semitone"},   {"DECAY x0.5","configured decay shortened"},
+    {"PITCH +1","up one semitone"},   {"PUNCH END","hits cut at PUNCH END"},
     {"",""},                          {"REVERSE","kicks play reversed"},
     {"RANDOM CUE","new cue rolled"},  {"DRIVE","distortion flips"},
     {"",""},                          {"",""},
     {"LEVEL DOWN","fades out over 2 s"},{"DUB ECHO","echo builds while held"},
-    {"SCREAM","crackle, then 50Hz roar"},{"PREVIOUS","back to previous kick"},
+    {"BPF LFO","sweeps once per bar"},{"PREVIOUS","back to previous kick"},
     {"AUDITION","hear the cue while held"},{"KEEP CUE","cue becomes the kick"}};
   const uint8_t pad=kickPadShown;            // 1..16
   if(!pad)return;

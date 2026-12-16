@@ -5,7 +5,8 @@
 namespace heldfx {
 enum Cc : uint8_t { SELECT=80, CHARACTER=81, MOTION=82, SIZE=83, MIX=84, KEEPALIVE=85, LAYERS=86 };
 constexpr uint8_t KICK_TEMP_MUTE=60, KICK_PERFORMANCE_HPF=62, KICK_TEMP_DECAY=63, KICK_TEMP_LEVEL=66, KICK_DUB_ECHO=65;
-constexpr uint8_t KICK_GROUND_MACHINE=70;
+// Pad 13 held BPF LFO (was the 50 Hz ground machine; same CC number).
+constexpr uint8_t KICK_BPF_LFO=70;
 // Acid Seed 3 internal held dub tail: shortens the voice decay and opens its
 // own feedback echo, independent of the Kick Seed's CC65 effect.
 constexpr uint8_t ACID_DUB_ECHO=111;

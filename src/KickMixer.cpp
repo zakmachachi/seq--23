@@ -168,7 +168,7 @@ void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
     d.print(i==REVERB&&microtimingSelected_?"KICK TIME":names[i]);d.setCursor(83,y);
     if(i==TAIL_START){
       const uint8_t value=value_[i];
-      const uint16_t ms=40+(uint16_t)value*60/127;
+      const uint16_t ms=40+(uint16_t)value*110/127; // same 40..150 ms map as the Seed
       d.print(ms);d.print("ms");
     }
     else if(i==ACID_DELAY_RATE)d.print(delayRateName(value_[i]));
