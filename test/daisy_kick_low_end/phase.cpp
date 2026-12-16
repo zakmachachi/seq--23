@@ -67,7 +67,7 @@ int main(int argc, char** argv)
     cc("mackamt", CC_MACKIE_AMOUNT, Arg("amount", .5));
     cc("tubeamt", CC_TUBE_AMOUNT, Arg("amount", .5));
     cc("mackie", CC_MIX_MACKIE_GAIN, 1); cc("tube", CC_MIX_TUBE_GAIN, 1);
-    cc("bpf", CC_MIX_BPF_GAIN, 1); cc("layers", CC_BPF_LAYER_COUNT, 0);
+    cc("bpf", CC_BPF_RETURN_MIX, .5); cc("layers", CC_BPF_LAYER_COUNT, 0);
     cc("bpf1", CC_BPF_LAYER1_FREQUENCY, 0);
     cc("bpf2", CC_BPF_LAYER2_FREQUENCY, .3);
     cc("bpf3", CC_BPF_LAYER3_FREQUENCY, .6);

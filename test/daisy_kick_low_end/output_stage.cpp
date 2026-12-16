@@ -100,7 +100,7 @@ static void CeilingGrid()
         CC(CC_RAT_AMOUNT, models[mi] == 2 ? 127 : 0);
         const int band = CcForHz(std::max(85.f, MidiNoteToFrequency((uint8_t)note)));
         CC(CC_BPF_LAYER1_FREQUENCY, band); CC(CC_BPF_LAYER2_FREQUENCY, band); CC(CC_BPF_LAYER3_FREQUENCY, band);
-        CC(CC_BPF_LAYER_COUNT, bpf ? 127 : 0); CC(CC_MIX_BPF_GAIN, bpf ? 127 : 89);
+        CC(CC_BPF_LAYER_COUNT, bpf ? 127 : 0); CC(CC_BPF_RETURN_MIX, bpf ? 127 : 64);
         CC(CC_MIX_LINE_GAIN, lines[li]);
         CC(CC_KICK_COMP_AMOUNT, comp ? 127 : 0); CC(CC_KICK_COMP_ENABLE, comp ? 127 : 0);
         CC(CC_KICK_DUB_ECHO, dub ? 127 : 0);
@@ -345,7 +345,7 @@ static void Retrigger()
         Boot();
         CC(CC_MIX_EXT_KICK_MODE, 0); CC(CC_CHARACTER_MODEL, 0);
         CC(CC_MACKIE_AMOUNT, 0); CC(CC_TUBE_AMOUNT, 0); CC(CC_RAT_AMOUNT, 0);
-        CC(CC_BPF_LAYER_COUNT, 0); CC(CC_MIX_BPF_GAIN, 89); CC(CC_MIX_LINE_GAIN, 64);
+        CC(CC_BPF_LAYER_COUNT, 0); CC(CC_BPF_RETURN_MIX, 64); CC(CC_MIX_LINE_GAIN, 64);
         CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_KICK_DUB_ECHO, 0);
         CC(CC_HARMONICS, wave); CC(CC_KICK_SHAPE_ABSOLUTE, 64); CC(CC_KICK_SWEEP_TIME, 64);
         CC(CC_DECAY_ABSOLUTE, 76); CC(CC_TAIL_DELAY_ABSOLUTE, 127);

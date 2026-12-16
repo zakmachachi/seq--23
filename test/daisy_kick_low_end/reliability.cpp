@@ -51,9 +51,9 @@ int main(){
   for(int i=0;i<24000;++i){float y=crusher.Process(.371f);max_step=fmaxf(max_step,fabsf(y-previous));previous=y;assert(std::isfinite(y));}
  }assert(max_step<.002f);assert(crusher.Process(0.f)==0.f);
  // Static BPF incurs no recurring transcendental coefficient work.
- macro_bpf_bank.Reset();auto updates=macro_bpf_bank.coefficient_updates;
- for(int i=0;i<6000;++i)macro_bpf_bank.Update();
- assert(macro_bpf_bank.coefficient_updates==updates);
+ macro_bpf_return_bank.Reset();auto updates=macro_bpf_return_bank.coefficient_updates;
+ for(int i=0;i<6000;++i)macro_bpf_return_bank.Update();
+ assert(macro_bpf_return_bank.coefficient_updates==updates);
  auto cc=[](int key,int value){ProcessMidiByte(0xbe);ProcessMidiByte(key);ProcessMidiByte(value);};
  cc(48,127);cc(54,127);cc(56,127);cc(47,127);cc(40,127);cc(59,127);
  // 30 seconds of wet model/boost/frequency/bit-depth automation and retriggers.

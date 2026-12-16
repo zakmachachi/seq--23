@@ -73,20 +73,21 @@ clock division, tanh compressor amount (K3 press toggles its clean
 level-matched bypass), kick gain (−15 to +21 dB), cutoff fade (K5 press
 enables 2–60 ms; off restores the existing 3 ms edge), and internal reverb.
 
-The three editable centres (85 Hz–3.2 kHz) feed up to three serial, broad
-two-octave Mackie-style mid boosts before the character stage. K4 edits the
+The three editable centres (85 Hz–3.2 kHz) tune up to three resonant
+band-passes after the character stage (the BPF bank, below). K4 edits the
 current centre and its button cycles 0–3 active sections. Both displays show
 all three centre frequencies, active or stored. The Mackie path restores the
 older body/presence shaping and dual-stage overload, with each nonlinear stage
 oversampled and the 48-sample wet latency matched by the clean path. The
-Mackie, Tube and RAT are wired the same way: the model takes the whole EQ'd
-kick and returns it full band at half level, and the clean kick (no EQ, no
-distortion) is layered in beside it at half level for the sub and the
-strike, with no filter on either layer. The model's amount fades from the
-EQ'd kick alone to this layered kick. After that stage a resonant return
-bank (three band-passes on the BPF centres, soft-clipped, level on CC75)
-filters what the distortion produced and adds it on top, as the firmware of
-12 September did. The tail gate starts at the adjustable back-menu time, cuts to zero
+Mackie, Tube and RAT are wired the same way: the model takes the whole
+kick and returns it full band at half level, and the clean kick is layered
+in beside it at half level for the sub and the strike, with no filter on
+either layer. The model's amount fades from the clean kick alone to this
+layered kick. After that stage sits the BPF: a resonant bank (three
+band-passes on the BPF centres, soft-clipped, level on CC75) that filters
+what the distortion produced and adds it on top, as the firmware of
+12 September did. It is the whole BPF: nothing sits in front of the
+distortion, and at BPF MIX 0 the layers change nothing. The tail gate starts at the adjustable back-menu time, cuts to zero
 over 3 ms, holds for the selected gap, then reopens over 3 ms. The output pump
 ducks for about 90 ms (80 ms hold and an 8 ms return) so bass returns directly
 behind the punch. The Kick Back Menu 2 Reverb knob click selects the 0–20 ms

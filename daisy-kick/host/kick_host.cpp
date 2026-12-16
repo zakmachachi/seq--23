@@ -18,7 +18,7 @@
  *   note=<0..127, default 36>   reverse=<0|1> (CC41)
  *   tmod=<0..1> (CC79, 0 = single glide)   belly=<0..1> (CC61, 0.5 ~ neutral)
  *   bitcrush=<0..1> (CC37, dirty return only)
- *   punchend=<0..1> (CC67 PUNCH END)  bpfgain=<0..1> (CC56)
+ *   punchend=<0..1> (CC67 PUNCH END)  bpfmix=<0..1> (CC75 BPF MIX)
  *   tempdecay=<0|1> (CC63, pad 4/12 PUNCH END decay)  bpflfo=<0|1> (CC70, pad 13)
  *   extkick=<0|1> (CC59, external input uses the kick processing path)
  *   externalhz=<Hz> externallevel=<amplitude> externalout=<path.f32>
@@ -322,7 +322,7 @@ int main(int argc, char** argv)
     maybe("belly",   CC_KICK_BELLY);
     maybe("sweeptime", CC_KICK_SWEEP_TIME);
     maybe("punchend", CC_KICK_TAIL_START);   /* PUNCH END, 40..150 ms */
-    maybe("bpfgain", CC_MIX_BPF_GAIN);
+    maybe("bpfmix", CC_BPF_RETURN_MIX);
     maybe("tempdecay", CC_KICK_TEMP_DECAY);  /* >= 0.5 = pad 4 held */
     maybe("bpflfo", CC_KICK_BPF_LFO);        /* >= 0.5 = pad 13 held */
     g_external_hz = ArgOr(argc, argv, "externalhz", 60.0);

@@ -33,7 +33,7 @@ pad; amber marks earlier keys still held.
 | 10 | ROLL | The sequencer plays extra kick hits that accelerate 1/4 → 1/8 → 1/16 → 1/32 across one bar, on the 24 PPQN kick grid (1/32 = 3 ticks), starting on the next beat after the press and repeating per bar until release. Transport stopped: no roll. |
 | 11 | KICK LEVEL DOWN | Ramps the kick to a quiet level over about two seconds; release restores it over about half a second. Press and release take effect at the next kick. |
 | 12 | DUB ECHO | cuts new kicks to PUNCH END like pad 4 and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
-| 13 | BPF LFO | one full-gain resonant BPF band (+24 dB, Q 3.75) sweeps 120 Hz → 3.2 kHz → 120 Hz on a log axis, one triangle cycle per bar, locked to MIDI clock. Starts at the low end on the first kick or quarter after the press (at once, free-running at the last tempo, when stopped). Takes over the Menu 2 BPF while held and restores it on release. The return bank after the distortion (BPF MIX, Menu 1 knob 2) follows the same sweep. Replaces the v1.5.0 ground scream (same CC70). |
+| 13 | BPF LFO | one resonant BPF band sweeps 120 Hz → 3.2 kHz → 120 Hz on a log axis, one triangle cycle per bar, locked to MIDI clock. Starts at the low end on the first kick or quarter after the press (at once, free-running at the last tempo, when stopped). Takes over the Menu 2 BPF while held and restores it on release. It plays at the BPF MIX level (Menu 1 knob 2), or at the default level if the knob is lower. The BPF is the bank after the distortion, so the sweep is strongest with a distortion model up. Replaces the v1.5.0 ground scream (same CC70). |
 | 14–16 | PREVIOUS / AUDITION / KEEP | KICK channel only. 14 returns to the previous kick, holding 15 plays the cue, 16 keeps the cue. |
 
 FUNCTION + steps 1–3 bypass these pads and stay the knob-loop record
@@ -90,9 +90,9 @@ block precede the actual boundary commit.
 Existing external pump/repeat/filter, pitch, reverb, bitcrush and Erosion
 processing → **held FX** → existing mono mixer/glue/ceiling.
 
-Pad 9 takes over the generated kick's three BPF layers temporarily. The BPF
-is in the kick's own path ahead of Mackie/Tube/RAT, so it is audible with the
-character at zero. No audio capture buffer is used. Pad 10 is sequencer-generated MIDI kick
+Pad 9 takes over the generated kick's three BPF layers temporarily, at the
+BPF MIX level or the default level if the knob is lower. The BPF is the bank
+after Mackie/Tube/RAT: with the character at zero it colours the strike only. No audio capture buffer is used. Pad 10 is sequencer-generated MIDI kick
 hits (see above); the Seed's own ratchet generator is no longer engaged.
 Other pads affect the external lane. The shared output glue still responds to
 their combined level. HAZARD may generate clicks with silent external input.
@@ -187,7 +187,7 @@ output, circular-buffer wrapping, exact release and preserved DECAY attack under
 ASan/UBSan. `bash test/held_fx/integration.sh` exercises the production MIDI
 parser/audio callback, clock/kick start, GPIO continuity and per-pad isolation;
 its `kick_pads.cpp` measures the pad 4/12 PUNCH END fall (3 SHAPE × 6 DECAY × 5
-PUNCH END), the BPF's band gain/bypass/stability, the pad 13 sweep against MIDI
+PUNCH END), the BPF's exact bypass at BPF MIX 0, its band gain and stability, the pad 13 sweep against MIDI
 clock with pad 9 precedence and restore, and the beat phase after Start/Continue.
 `bash test/kick_host/run.sh` also covers all held-effect OLED text bounds.
 

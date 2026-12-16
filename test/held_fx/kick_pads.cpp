@@ -140,25 +140,28 @@ int main(){
     CC(CC_KICK_TEMP_DECAY,0);CC(CC_DECAY_ABSOLUTE,64);CC(CC_KICK_TAIL_START,64);CC(CC_KICK_SHAPE_ABSOLUTE,64);Render(48000);
     printf("PASS: pads 4/12 PUNCH END decay within %.1f%% over 3 SHAPE x 6 DECAY x 5 PUNCH END; latched per hit\n",100*worst);
 
-    // ---- 2. BPF in the kick path, audible with the character at zero.
+    // ---- 2. BPF: a resonant bank after the distortion, its level on BPF MIX.
     const uint8_t cc800=uint8_t(lroundf(127.f*logf(800.f/MACRO_BPF_LOW_HZ)/logf(MACRO_BPF_HIGH_HZ/MACRO_BPF_LOW_HZ)));
     CC(CC_BPF_LAYER1_FREQUENCY,cc800);const double centre=macro_bpf_target_hz[0];
     // Hits start from silence (3 s apart) so only the BPF differs.
     CC(CC_DECAY_ABSOLUTE,40);
     CC(CC_BPF_LAYER_COUNT,0);Render(144000);auto off=Hit(14400);Render(144000);
-    // Count 0 is an exact bypass once settled.
-    for(float x:{0.3f,-0.7f,0.01f})assert(macro_bpf_bank.Process(x)==x);
+    // BPF MIX 0 with a layer on: nothing is added, sample for sample.
+    CC(CC_BPF_RETURN_MIX,0);CC(CC_BPF_LAYER_COUNT,42);Render(144000);auto muted=Hit(14400);Render(144000);
+    float muted_diff=0;for(size_t i=0;i<off.size();++i)muted_diff=fmaxf(muted_diff,fabsf(muted[i]-off[i]));
+    assert(muted_diff==0.f && macro_bpf_return_bank.idle);
+    CC(CC_BPF_LAYER_COUNT,0);CC(CC_BPF_RETURN_MIX,64);Render(144000);
     // Layer count latches at Note-On: the first hit carries the change.
     CC(CC_BPF_LAYER_COUNT,42);Render(9600);auto first=Hit(14400);Render(144000);
     auto on=Hit(14400);Render(24000);
     const double first_rise=10*log10(BandEnergy(first,centre*.95,centre*1.05)/BandEnergy(off,centre*.95,centre*1.05));
     const double rise=10*log10(BandEnergy(on,centre*.95,centre*1.05)/BandEnergy(off,centre*.95,centre*1.05));
     float peak_off=0,peak_on=0;for(float v:off)peak_off=fmaxf(peak_off,fabsf(v));for(float v:on)peak_on=fmaxf(peak_on,fabsf(v));
-    printf("  BPF 1 layer at %.0f Hz, default gain: band +%.1f dB (first hit after the change +%.1f dB), peak %.3f -> %.3f\n",
+    printf("  BPF 1 layer at %.0f Hz, BPF MIX default, no model: band +%.1f dB (first hit after the change +%.1f dB), peak %.3f -> %.3f\n",
            centre,rise,first_rise,peak_off,peak_on);
-    assert(rise>=12.0 && first_rise>=12.0);
-    // Every centre and layer count stays finite/stable; report peaks at max gain.
-    CC(CC_MIX_BPF_GAIN,127);
+    assert(rise>=4.0 && first_rise>=4.0);
+    // Every centre and layer count stays finite/stable; report peaks at BPF MIX max.
+    CC(CC_BPF_RETURN_MIX,127);
     float max_peak[4]={};
     for(uint8_t layers=0;layers<4;++layers)for(uint8_t f=0;f<128;f+=21){
         CC(CC_BPF_LAYER_COUNT,uint8_t(layers*42+(layers==3)));
@@ -176,12 +179,13 @@ int main(){
         CC(CC_BPF_LAYER1_FREQUENCY,f);CC(CC_BPF_LAYER2_FREQUENCY,f);CC(CC_BPF_LAYER3_FREQUENCY,f);
         Render(4800);auto y=Hit(14400);for(float v:y)stacked=fmaxf(stacked,fabsf(v));
     }
-    printf("  BPF max gain output peaks: layers 0 %.3f, 1 %.3f, 2 %.3f, 3 %.3f; 3 stacked on one centre %.3f\n",
+    printf("  BPF MIX max output peaks: layers 0 %.3f, 1 %.3f, 2 %.3f, 3 %.3f; 3 stacked on one centre %.3f\n",
            max_peak[0],max_peak[1],max_peak[2],max_peak[3],stacked);
-    puts("PASS: BPF in path: +12 dB rule, exact bypass at count 0, finite at every centre/layer count");
+    puts("PASS: BPF bank: exact bypass at BPF MIX 0, audible at the default, finite at every centre/layer count");
 
     // ---- 3. Pad 13 BPF LFO: one triangle per bar on the clock, restore on release.
-    CC(CC_MIX_BPF_GAIN,89);CC(CC_BPF_LAYER_COUNT,85);
+    // BPF MIX is at 0 here: a held BPF pad plays at the default level anyway.
+    CC(CC_BPF_RETURN_MIX,0);CC(CC_BPF_LAYER_COUNT,85);
     CC(CC_BPF_LAYER1_FREQUENCY,20);CC(CC_BPF_LAYER2_FREQUENCY,60);CC(CC_BPF_LAYER3_FREQUENCY,100);
     Render(9600);
     const uint8_t saved_count=macro_bpf_layer_count;float saved_hz[3];
@@ -228,16 +232,17 @@ int main(){
     assert(!held_fx_engine.KickBpfEngaged());
     assert(macro_bpf_layer_count==saved_count && macro_bpf_layer_count_latched==saved_count);
     for(int i=0;i<3;++i)assert(macro_bpf_target_hz[i]==saved_hz[i]);
-    // Pad 13 alone: release restores Menu 2 at once, and the bank glides back.
+    // Pad 13 alone: release restores Menu 2 at once, the bank glides back
+    // and BPF MIX returns to the knob (0 here: the bank stops).
     CC(CC_KICK_BPF_LFO,127);Clocked(40,true,nullptr,&sweep_peak);
-    assert(macro_bpf_bank.lfo_gain>0.f && macro_bpf_layer_count==1);
+    assert(macro_bpf_layer_count==1 && !macro_bpf_return_bank.idle &&
+           param_bpf_return>PARAM_BPF_RETURN_DEFAULT*.99f && param_bpf_return<=PARAM_BPF_RETURN_DEFAULT);
     float release_step=0,prior=0;
     CC(CC_KICK_BPF_LFO,0);
     {auto y=Render(14400);for(float v:y){release_step=fmaxf(release_step,fabsf(v-prior));prior=v;}}
-    assert(macro_bpf_layer_count==saved_count && macro_bpf_bank.lfo_gain==0.f);
+    assert(macro_bpf_layer_count==saved_count && param_bpf_return==0.f && macro_bpf_return_bank.idle);
     for(int i=0;i<3;++i)assert(macro_bpf_target_hz[i]==saved_hz[i] &&
-        fabsf(macro_bpf_bank.current_hz[i]-saved_hz[i])<saved_hz[i]*.001f);
-    assert(fabsf(macro_bpf_bank.current_gain_db[0]-MacroBpfBank::BPF_MAX_GAIN_DB*param_bpf_gain)<.01f);
+        fabsf(macro_bpf_return_bank.current_hz[i]-saved_hz[i])<saved_hz[i]*.001f);
     // Stopped transport: starts at once and free-runs at the last tempo.
     ProcessMidiByte(0xfc);Render(4800);
     CC(CC_KICK_BPF_LFO,127);Block();assert(kick_bpf_lfo.active && kick_bpf_lfo.hz==heldfx::KickBpfLfo::LOW_HZ);

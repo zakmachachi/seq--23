@@ -1,11 +1,13 @@
-// The resonant return bank after the distortion (MacroBpfReturnBank), the
+// The BPF: a resonant bank after the distortion (MacroBpfReturnBank), the
 // audible BPF of 12 September restored: band-passes fed by the kick as it
 // leaves the distortion stage, soft-clipped and added on top, with BPF MIX
-// (CC75) as its level. Checked on the production callback, MIDI in,
+// (CC75) as its level. Nothing else belongs to the BPF: there is no EQ in
+// front of the distortion. Checked on the production callback, MIDI in,
 // 2-sample blocks:
 //
 //   1. Off is exact: at layer count 0 the output is bit-identical at any
-//      BPF MIX, and at BPF MIX 0 the bank is not run, for every model.
+//      BPF MIX, and at BPF MIX 0 three layers are bit-identical to none
+//      and the bank is not run, for every model.
 //   2. It colours the distorted tail: with a model at full, three layers at
 //      330/700/1450 Hz and the default MIX lift the tail's 400 Hz-2 kHz by
 //      2 to 8 dB (the bank then: +3.7 / +3.3 dB with Mackie).
@@ -137,10 +139,13 @@ int main(int argc, char** argv)
         Kick(model, 36, 0, 64);
         const std::vector<float> none64 = Kick(model, 36, 0, 64), none127 = Kick(model, 36, 0, 127);
         CHECK(none64 == none127, "%s: BPF MIX changes the output at layer count 0", kModel[model]);
-        // MIX 0 with layers on is the bells alone. The second pair has
-        // the bank running at 8x in the patch before it.
+        // MIX 0 with layers on adds nothing at all.
+        Kick(model, 36, 0, 0);
+        const std::vector<float> none0 = Kick(model, 36, 0, 0);
         Kick(model, 36, 3, 0);
         const std::vector<float> off = Kick(model, 36, 3, 0);
+        CHECK(off == none0, "%s: three layers at BPF MIX 0 change the kick", kModel[model]);
+        // The same with the bank running at 8x in the patch before it.
         Kick(model, 36, 3, 127);
         const std::vector<float> off_after = Kick(model, 36, 3, 0);
         double worst = 0;
@@ -148,7 +153,7 @@ int main(int argc, char** argv)
         CHECK(worst < 1e-4, "%s: BPF MIX 0 differs by %.2e after the bank has run", kModel[model], worst);
         CHECK(macro_bpf_return_bank.idle, "%s: the bank still runs at BPF MIX 0", kModel[model]);
     }
-    printf("off: BPF MIX 0 and layer count 0 are exact for every model\n");
+    printf("off: layer count 0 at any BPF MIX, and three layers at BPF MIX 0, are bit-identical to no BPF for every model\n");
 
     // 2-4. What the default MIX does, per model and note.
     for(int model = 0; model <= 3; ++model) for(int note : {30, 36, 43})

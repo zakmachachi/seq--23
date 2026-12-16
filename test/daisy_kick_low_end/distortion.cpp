@@ -121,10 +121,10 @@ static int CcForHz(float hz){ int best=0; for(int c=0;c<128;++c) if(fabsf(kickda
 struct Setup
 {
     int model = 0, mackie = 0, tube = 0, rat = 0;   // CC values
-    int layers = 0, bpf_gain = 89, bpf_cc[3] = {35, 65, 95};
+    int layers = 0, bpf_cc[3] = {35, 65, 95};
     int line = 64, comp_on = 0, comp_amt = 0, dub = 0, reverb = 0;
-    // BPF MIX (CC75), the return bank after the distortion. Off unless a
-    // row names it, so the other rows keep measuring the EQ and the models.
+    // BPF MIX (CC75), the level of the BPF bank after the distortion. Off
+    // unless a row names it, so the other rows measure the models alone.
     int bank = 0;
 };
 static void Apply(const Setup& s, int wave, int shape, int decay, bool extkick)
@@ -133,7 +133,7 @@ static void Apply(const Setup& s, int wave, int shape, int decay, bool extkick)
     CC(CC_CHARACTER_MODEL, s.model == 1 ? 127 : s.model == 2 ? 64 : 0);
     CC(CC_MACKIE_AMOUNT, s.mackie); CC(CC_TUBE_AMOUNT, s.tube); CC(CC_RAT_AMOUNT, s.rat);
     CC(CC_BPF_LAYER1_FREQUENCY, s.bpf_cc[0]); CC(CC_BPF_LAYER2_FREQUENCY, s.bpf_cc[1]); CC(CC_BPF_LAYER3_FREQUENCY, s.bpf_cc[2]);
-    CC(CC_BPF_LAYER_COUNT, s.layers); CC(CC_MIX_BPF_GAIN, s.bpf_gain);
+    CC(CC_BPF_LAYER_COUNT, s.layers);
     CC(CC_BPF_RETURN_MIX, s.bank);
     CC(CC_MIX_LINE_GAIN, s.line);
     CC(CC_KICK_COMP_AMOUNT, s.comp_amt); CC(CC_KICK_COMP_ENABLE, s.comp_on);
@@ -215,14 +215,10 @@ int main(int argc, char** argv)
     add("comp 64", [](Setup& s){ s.comp_on=127; s.comp_amt=64; });
     add("comp 127 + line +21dB", [](Setup& s){ s.comp_on=127; s.comp_amt=127; s.line=127; });
     add("comp 127", [](Setup& s){ s.comp_on=127; s.comp_amt=127; });
-    add("bpf max (3 on f0, gain 127)", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; });
-    add("bpf max + mackie 127", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.mackie=127; });
-    add("bpf 1 layer full on f0", [](Setup& s){ s.layers=42; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; });
-    add("bpf max + rat 127", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.model=2; s.rat=127; });
-    add("bpf max + tube 127", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.model=1; s.tube=127; });
-    add("bpf max + line +21dB", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.line=127; });
-    // The return bank at its default level (4x) and at full (8x), three
-    // layers on f0 with the EQ at default gain, as the sequencer sends it.
+    // The BPF bank at its default level (4x) and at full (8x), three
+    // layers on f0.
+    add("bank 8x", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=127; });
+    add("bank 8x + line +21dB", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=127; s.line=127; });
     add("bank 4x", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; });
     add("bank 4x + mackie 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; s.mackie=127; });
     add("bank 4x + tube 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; s.model=1; s.tube=127; });
@@ -257,42 +253,30 @@ int main(int argc, char** argv)
     struct Bound { const char* probe; const char* setup; double db; const char* why; };
     static const Bound bounds[] = {
         // The RAT has no exception: with its gain range at 20x on the kick
-        // (it was 80x) every RAT row meets the default, the worst being
-        // -82.3 with three EQ bands on a 5.3 kHz tone (80x: -56 to -76).
+        // (it was 80x) every RAT row meets the default (80x: -56 to -76).
         // Tube. Its return used to be a quiet layer (gain 0.20) on top of
         // the full clean kick; it is now mixed like the other two models,
         // 0.625 of it against half the clean kick: 16 dB more return per
         // unit of clean signal. Its products rise by those 16 dB against
         // f0 (kick46 square: -83.5 -> -67.7) and are unchanged against the
-        // Tube's own output. With three EQ bands stacked on a steady tone
-        // the stage is driven 30 dB harder still, and the reference no
-        // longer contains the EQ'd tone. The EQ bells are Q 3.75 (they were
-        // Q 5): 5.3 kHz sits on their upper skirt, which now passes 1.2 dB
-        // more of the tone into the model (Tube -48.0 -> -44.8, Mackie
-        // -77.0 -> -70.7 on that row). The model is unchanged.
+        // Tube's own output.
         {"ext 5.3k", "tube 127", -55, "Tube full drive, return level with the other models (was -71 as a quiet layer; before 4x + ADAA -63)"},
-        {"ext 5.3k", "bpf max + tube 127", -44, "3 BPF bands on the tone into Tube"},
-        {"ext 1.9k", "bpf max + tube 127", -53, "3 BPF bands on the tone into Tube"},
         {"kick46 square", "tube 127", -66, "Tube full drive on a square kick (was -83.5 as a quiet layer)"},
-        {"bass41 sine", "bpf max + tube 127", -75, "3 BPF bands on a sustained note into Tube"},
-        // Mackie. The old -68 was measured against a +33 dB EQ'd clean copy
-        // that used to sit beside the distorted tone (35 %). The clean
-        // layer is now the tone without EQ, at half level, and the same
-        // products read -51.8 against it. A 1.9 kHz sine with three bands
-        // stacked on it is not a kick: the kick rows stay below -85.
-        {"ext 1.9k", "bpf max + mackie 127", -51, "3 BPF bands on the tone into Mackie (before -26)"},
-        {"ext 5.3k", "bpf max + mackie 127", -69, "3 BPF bands on the tone into Mackie (before -61)"},
-        // The return bank (BPF MIX). Its two soft clips run at 48 kHz, as
+        // The BPF bank (BPF MIX). Its two soft clips run at 48 kHz, as
         // they did on 12 September: the worst-case CPU has no room for a
         // third 4x island beside the model's. On the sine kick, which is
         // all the sequencer can now play, every bank row meets the default
         // (-83.7 dB at worst). A steady high tone on EXT IN with three
         // bands stacked on it squares the bank's feed and aliases; so does
         // the square oscillator, which the sequencer no longer reaches.
+        // The figures are against the tone itself: while the EQ bells
+        // still sat in front they lifted that reference by up to 23 dB
+        // and these rows read that much better (square -86 to -66) for
+        // the same products.
         // These three come last: the last match sets a row's bound.
-        {"kick46 square", "bank", -65, "return bank on the square oscillator (not reachable from the sequencer)"},
-        {"ext 1.9k", "bank", -44, "return bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
-        {"ext 5.3k", "bank", -45, "return bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
+        {"kick46 square", "bank", -56, "BPF bank on the square oscillator (not reachable from the sequencer)"},
+        {"ext 1.9k", "bank", -45, "BPF bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
+        {"ext 5.3k", "bank", -42, "BPF bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
     };
     for(const Row& row : rows)
     {

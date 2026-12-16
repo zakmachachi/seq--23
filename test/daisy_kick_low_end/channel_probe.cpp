@@ -28,9 +28,15 @@ int main(int argc,char**argv){
 #endif
  } else if(!strcmp(mode,"alias")){
   int count=argc>3?atoi(argv[3]):0;double hz=argc>4?atof(argv[4]):3001.;
-  macro_bpf_layer_count_latched=count;param_bpf_gain=1;param_mackie_gain=1;
+  macro_bpf_layer_count_latched=count;param_mackie_gain=1;
+#ifdef OLD_MODEL
+  param_bpf_gain=1;
+#endif
   macro_bpf_target_hz[0]=330;macro_bpf_target_hz[1]=700;macro_bpf_target_hz[2]=1450;
-  macro_bpf_bank.Reset();MacroMackieProcessor m;m.Reset();
+#ifdef OLD_MODEL
+  macro_bpf_bank.Reset(); // firmware that still had the EQ bells
+#endif
+  MacroMackieProcessor m;m.Reset();
   for(int i=0;i<96000;++i){float x=.5*sin(2*M_PI*hz*i/48000.);
 #ifdef OLD_MODEL
    x=macro_bpf_bank.ProcessDriveFeed(x);

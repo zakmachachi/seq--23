@@ -36,8 +36,8 @@ at its midpoint, has finer travel near a steady bass note, and extends to a
 four-octave pitch start at maximum. DECAY maps from 40 ms to a tempo-relative
 16-beat T30 after the 100 ms impact section; maximum is an indefinite sustain
 that releases smoothly when DECAY is lowered. BPF (`bpf` layer count, `bpf1..3`
-centres, `bpfgain` CC56) is up to three resonant bands in the kick's own path,
-ahead of the character models. `punchend` sets PUNCH END (CC67, 40–150 ms);
+centres, `bpfmix` CC75) is up to three resonant bands after the character
+models, added on top of the kick; at `bpfmix=0` it adds nothing. `punchend` sets PUNCH END (CC67, 40–150 ms);
 `tempdecay=1` holds pad 4 (CC63), cutting each hit to PUNCH END; `bpflfo=1`
 holds pad 13 (CC70); the harness sends no MIDI clock, so the sweep free-runs at
 `bpm`.

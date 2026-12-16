@@ -1,4 +1,4 @@
-// The layered kick: EQ -> distortion, plus the clean kick beside it.
+// The layered kick: the distortion, plus the clean kick beside it.
 //
 // Every model (Mackie, Tube, RAT) is wired the same way, see
 // MacroCharacterProcessor in the firmware: the distorted kick at half level
@@ -60,11 +60,11 @@ static void Boot()
 }
 static const char* kModel[] = {"none", "Mackie", "Tube", "RAT"};
 // model: 0 none, 1 Mackie, 2 Tube, 3 RAT
-static void Patch(int model, int amount, int eq_layers)
+static void Patch(int model, int amount, int bpf_layers)
 {
     Boot();
     CC(CC_MACKIE_AMOUNT, 0); CC(CC_TUBE_AMOUNT, 0); CC(CC_RAT_AMOUNT, 0);
-    CC(CC_BPF_LAYER_COUNT, eq_layers ? 127 : 0);
+    CC(CC_BPF_LAYER_COUNT, bpf_layers ? 127 : 0);
     CC(CC_MIX_LINE_GAIN, 30);          // low line gain: the limiter stays out
     CC(CC_DECAY_ABSOLUTE, 127);
     CC(CC_CHARACTER_MODEL, model == 2 ? 127 : model == 3 ? 64 : 0);
@@ -73,9 +73,9 @@ static void Patch(int model, int amount, int eq_layers)
     if(model == 3) CC(CC_RAT_AMOUNT, amount);
 }
 // One second of the second hit of a note, after the settings have settled.
-static std::vector<float> Kick(int model, int amount, int note, int eq_layers = 0)
+static std::vector<float> Kick(int model, int amount, int note, int bpf_layers = 0)
 {
-    Patch(model, amount, eq_layers);
+    Patch(model, amount, bpf_layers);
     std::vector<float> bus;
     Render(bus, 24000);
     Midi(0x90 | MIDI_CHANNEL_KICK, note, 100); Render(bus, 24000);
@@ -115,8 +115,8 @@ static double Dip(const std::vector<float>& x, const std::vector<float>& ref)
 }
 
 // The distortion stage on its own, driven directly with a steady sine. The
-// clean inputs are the same sine delayed by the stage's 48 samples.
-// clean_on: feed the clean kick (plain) as the callback does, or mute it.
+// clean input is the same sine delayed by the stage's 48 samples.
+// clean_on: feed the clean kick as the callback does, or mute it.
 static double StageTone(int model, double hz, bool clean_on)
 {
     Patch(model, 127, 0);
@@ -128,7 +128,7 @@ static double StageTone(int model, double hz, bool clean_on)
         const float x = 0.5f * (float)sin(2 * kPi * hz * i / kRate);
         const float delayed = delay[pos]; delay[pos] = x; if(++pos == 48) pos = 0;
         const float out = macro_character_processor.ProcessWet(
-            clean_on ? delayed : 0.0f, delayed, x);
+            clean_on ? delayed : 0.0f, x);
         if(i >= 24000) y.push_back(out);
     }
     return Tone(y.data(), y.size(), hz) / 0.5;
@@ -184,21 +184,22 @@ int main(int argc, char** argv)
     }
 
     // A model at amount 0 is no model: bit-identical. The row for "none"
-    // shows the comparison itself repeats exactly. The first render after
-    // the EQ setting changes is thrown away: re-booting the firmware inside
-    // one process leaves the EQ's coefficient ramp where the last run had
-    // it (1e-6 of difference), which a power-on never sees.
-    for(int eq_layers : {0, 3})
+    // shows the comparison itself repeats exactly, also with three BPF
+    // layers at the default BPF MIX. The first render after the BPF
+    // setting changes is thrown away: an in-process re-boot keeps the
+    // patch before it until the first Note-On, which a power-on never
+    // sees.
+    for(int bpf_layers : {0, 3})
     {
-        Kick(0, 0, 36, eq_layers);
-        const std::vector<float> none = Kick(0, 0, 36, eq_layers);
+        Kick(0, 0, 36, bpf_layers);
+        const std::vector<float> none = Kick(0, 0, 36, bpf_layers);
         for(int model = 0; model <= 3; ++model)
         {
-            const std::vector<float> x = Kick(model, 0, 36, eq_layers);
+            const std::vector<float> x = Kick(model, 0, 36, bpf_layers);
             size_t different = 0; double worst = 0;
             for(size_t i = 0; i < x.size(); ++i) if(x[i] != none[i]){ ++different; worst = std::max(worst, (double)fabsf(x[i] - none[i])); }
-            printf("  %-6s at amount 0, %d EQ bands: %zu of %zu samples differ from no model (largest %.2g)\n", kModel[model], eq_layers, different, x.size(), worst);
-            CHECK(different == 0, "%s at amount 0 changes the kick (%zu samples, %d EQ bands)", kModel[model], different, eq_layers);
+            printf("  %-6s at amount 0, %d BPF layers: %zu of %zu samples differ from no model (largest %.2g)\n", kModel[model], bpf_layers, different, x.size(), worst);
+            CHECK(different == 0, "%s at amount 0 changes the kick (%zu samples, %d BPF layers)", kModel[model], different, bpf_layers);
         }
     }
 
