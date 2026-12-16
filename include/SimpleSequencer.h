@@ -10,6 +10,7 @@
 #include "KickMixer.h"
 #include "SoftSynthProtocol.h"
 #include "MotifPages.h"
+#include "MicroTiming.h"
 #include <EEPROM.h>
 // OLED
 #include <Wire.h>
@@ -45,7 +46,8 @@ class SimpleSequencer {
     void handleButtonIRQ(uint8_t idx);
     // Engine runs on a 250 us hardware timer for bounded MIDI RX/step latency.
     void runEngine();
-    void internalClockTick();
+    // stampMicros/external feed the microtiming clock model.
+    void internalClockTick(uint32_t stampMicros=0,bool external=false);
 
   private:
     KickPerformance kickPerformance;
@@ -325,12 +327,42 @@ class SimpleSequencer {
     // --- TICK-BASED NOTE LENGTH ENGINE ---
     uint32_t noteOffTick[NUM_CHANNELS];
     uint32_t absoluteTickCounter = 0;
-    uint8_t kickMicrotiming = 0; // 0..127 advances kick by 0..20 ms
-    uint32_t kickStepSerial = 0, kickEarlySerial = 0;
-    uint32_t kickEarlyDueMicros = 0, kickClockPeriodMicros = 0;
-    uint32_t kickLastClockMicros = 0;
-    uint8_t kickEarlyStep = 0, kickEarlyChannel = 255, kickEarlyPageOffset = 0;
-    bool kickEarlyPending = false, kickEarlyFired = false;
+    // --- MICROTIMING (KICK TIME / ACID TIME, include/MicroTiming.h) ---
+    // A group with a non-zero offset (or the kick while the pad-10 roll is
+    // held) is played by its lane: the lane replays the master ticks shifted
+    // in time and owns that group's note-offs, ratchets and step triggers.
+    // With no lane active the engine runs exactly the unshifted path.
+    enum TimingGroup : uint8_t { TG_KICK=0, TG_ACID=1, TG_COUNT=2, TG_NONE=255 };
+    struct PlayPos { uint16_t step=0; uint8_t page=0; };
+    microtiming::Clock microClock;
+    microtiming::Lane microLane[TG_COUNT];
+    PlayPos microPosCur{}, microPosPrev{}, microLanePos[TG_COUNT]{};
+    volatile uint8_t microTimeUi[TG_COUNT]={microtiming::UI_CENTRE,microtiming::UI_CENTRE};
+    int8_t microServicingGroup=-1;  // lane being replayed (tick base for triggers)
+    uint32_t microServicingTick=0;
+    bool triggerFired=false;        // set when triggerChannel() sends its note
+    bool kickRollTrigger=false;     // the trigger in flight is a pad-10 roll hit
+    volatile bool kickRollHeld=false;
+    microtiming::Roll kickRoll;
+    uint8_t timingGroup(uint8_t ch) const;
+    bool laneOwns(uint8_t ch) const {
+      if(!microLane[TG_KICK].active && !microLane[TG_ACID].active)return false;
+      const uint8_t g=timingGroup(ch);
+      return g<TG_COUNT && microLane[g].active;
+    }
+    bool laneWanted(uint8_t g) const;
+    PlayPos nextPlayPos(PlayPos p) const;
+    void microStart(uint32_t nowMicros,bool external,bool resume);
+    void microStop();
+    void serviceMicroLanes(uint32_t nowMicros);
+    void microLaneTick(uint8_t g,uint32_t tick);
+    bool microLaneStep(uint8_t g,const PlayPos& pos);
+    void fireKickRollHit();
+    // --- STEP BUTTON MODE (acid back menu, K4 push) ---
+    // false = LIVE STEPS (steps edit; kick pads only on a KICK channel),
+    // true  = KICK MODE (the 16 step buttons are kick pads on every channel).
+    bool stepKickMode = false;
+    bool kickPadScope() const { return stepKickMode || isKickChannel(selectedChannel); }
     // --- FILL / PERFORMANCE MODES ---
     bool fillModeActive = false; // live hold modifier (CHANNEL_BTN_PIN)
     // per-step Fill memory: 0 = normal, 1 = fill (plays only when Fill held), 2 = anti-fill (never plays)
@@ -583,7 +615,6 @@ class SimpleSequencer {
     void randomizeEuclidMelody(uint8_t ch);
     void readEncoders();
     void shiftEuclidNotes(uint8_t ch, int steps);
-    void scheduleKickAdvance(uint32_t nowMicros);
     void triggerChannel(uint8_t ch, uint8_t stepOverride=255, uint8_t pageOffset=0);
     void clearTrack(uint8_t ch);
     // --- CONTEXTUAL POT INPUT HANDLERS ---
@@ -656,6 +687,11 @@ class SimpleSequencer {
       uint8_t savedScreechLevel[NUM_CHANNELS],savedScreechStyle[NUM_CHANNELS];
       uint8_t savedSkitterTiming[NUM_CHANNELS];
       uint8_t savedSynthFlags[NUM_CHANNELS]; // bit 0 Mackie, 1 skitter, 2 acid mod
+      // SAVE_MAGIC_V26. (The Acid Seed block above is laid out but is not
+      // yet written or read by saveState()/loadState().)
+      uint8_t savedKickTime;  // KICK TIME 0..127, 64 = 0 ms (+/-20 ms)
+      uint8_t savedAcidTime;  // ACID TIME 0..127, 64 = 0 ms
+      uint8_t savedStepMode;  // 0 LIVE STEPS, 1 KICK MODE
       // v16: the mix page's third slot is TAIL ATTACK (was the Tube gain);
       // no new fields, only a new meaning for an old one.
     };

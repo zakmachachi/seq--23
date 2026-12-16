@@ -114,7 +114,19 @@ The back menu (FUNCTION + MENU2 while KICK is selected) has one sound parameter 
 | 3 | Tanh compressor amount / CC68. Press K3 / CC69 to enable or cleanly bypass it. A smoothed level matcher supplies makeup gain; bypass returns the untouched signal at unity. |
 | 4 | Kick output gain / CC53, −15 to +21 dB; centre is unity. |
 | 5 | Tail-gate fade / CC71, 2–60 ms; press K5 / CC72 to enable or restore the default 3 ms edge. |
-| 6 | Internal reverb amount / CC36. |
+| 6 | Internal reverb amount / CC36. Click K6 to switch the knob to **KICK TIME** and back. |
+
+**KICK TIME** (K6 clicked) shifts everything the Teensy sends for a kick hit —
+held-control CCs, the CC110–115 next-hit packet, note-off/on and ratchet
+repeats, and the pad-10 roll — against the master clock and every other
+instrument: −20.0 ms (early) … 0.0 ms … +20.0 ms (late), shown with sign and
+one decimal; the stored value is 0–127 with 64 = 0. Late hits are deferred from
+the observed step time; early hits are fired from a prediction of the next
+step time, and the first step after Start is never early. The offset is
+clamped to five 24 PPQN ticks (5/6 of a sixteenth) when steps are shorter.
+It is a Teensy scheduler setting (internally CC74, never sent to the Seed) and
+is saved with the patch (v26); a v25 patch's 0–20 ms advance loads as the
+equal negative offset. The acid back menu has the same control as ACID TIME.
 
 K6 reverb stays synchronized with its sound-control page value. The six-byte saved menu payload keeps its size; older patches load safe
 defaults for the redesigned controls.

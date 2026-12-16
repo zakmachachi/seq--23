@@ -8,6 +8,7 @@
 #include "KickPerformance.h"
 #include "KickMixer.h"
 #include "KickShapeModel.h"
+#include "MicroTiming.h"
 #undef private
 using K=KickPerformance;
 static std::deque<long> draws;
@@ -65,14 +66,22 @@ int main(int argc,char**){
   assert(decaySeconds(126)>7.f&&decaySeconds(126)<8.f);
   assert(isinf(decaySeconds(127)));
   assert(decaySeconds(32)>decaySeconds(0)&&decaySeconds(32)<decaySeconds(64));}
- // Back Menu 2's reverb knob click selects kick advance without stealing
- // the reverb value; its CC74 is a Teensy timing parameter, not Seed audio.
- {MixerHarness h;h.k.sampleAngle(5,0.f);h.k.buttonEdge(5,true,10);h.k.buttonEdge(5,false,11);
+ // Back Menu 2's reverb knob click selects KICK TIME (signed, 64 = 0 ms)
+ // without stealing the reverb value; its CC74 is a Teensy timing parameter,
+ // not Seed audio.
+ {MixerHarness h;assert(h.k.microtiming()==64);
+  h.k.sampleAngle(5,0.f);h.k.buttonEdge(5,true,10);h.k.buttonEdge(5,false,11);
   h.k.sampleAngle(5,0.f);h.k.sampleAngle(5,-6.2831853f*20.f/128.f);
-  assert(h.k.microtiming()>=19&&h.k.microtiming()<=20&&h.sent(74));
+  assert(h.k.microtiming()>=83&&h.k.microtiming()<=84&&h.sent(74));
+  assert(microtiming::OffsetUs(h.k.microtiming())>0); // turned up = later
+  for(int i=0;i<200;++i){h.k.sampleAngle(5,-6.2831853f*(20.f+i*4.f)/128.f);} // far past +20 ms
+  assert(h.k.microtiming()==127&&microtiming::OffsetUs(127)==20000);
+  for(int i=0;i<400;++i){h.k.sampleAngle(5,-6.2831853f*(820.f-i*4.f)/128.f);}  // far past -20 ms
+  assert(h.k.microtiming()==0&&microtiming::OffsetUs(0)==-20000);
   h.k.buttonEdge(5,true,20);h.k.buttonEdge(5,false,21);
   h.k.sampleAngle(5,-6.2831853f*20.f/128.f);h.k.sampleAngle(5,-6.2831853f*40.f/128.f);
-  assert(h.sent(36));h.k.setMicrotiming(127);assert(h.k.microtiming()==127);}
+  assert(h.sent(36));h.k.setMicrotiming(127);assert(h.k.microtiming()==127);
+  h.midi.clear();h.k.setMicrotiming(200);assert(h.k.microtiming()==127&&h.midi.back()==std::make_pair(74,127));}
  // Retry a full startup snapshot, including routing and reset-mask CCs.
  {Harness h;h.midi.clear();h.ready=false;K::ControllerState retryState=h.k.state();h.k.restoreFrom(retryState);assert(h.midi.empty());
  h.ready=true;h.k.service(1);assert(h.midi.size()==29);assert(h.sent(92,14)&&h.sent(90,0)&&h.sent(91,0));
@@ -163,5 +172,5 @@ int main(int argc,char**){
  h.k.setActive(false);int frames=a.frames;h.k.render(a,&b,200,16000);assert(a.frames==frames);}
  {Harness h;Adafruit_SH1106G d;for(uint8_t pad=1;pad<=16;++pad){h.k.setHeldFx(pad,uint16_t(1u<<(pad-1)),0);h.k.renderHeldFx(d,200,1000);if(pad==10)assert(d.has("RATCHET"));else assert(d.has(heldfx::Name((pad-1)%8)));}}
  for(int cc=0;cc<128;++cc)assert(fabsf(K::frequency(K::BPF1,cc)-kickdaisy::bpfHz(cc))<.001f);
- puts("PASS: decay range/infinity, kick advance selector, six-slot FX, routing, bar resets, relative ADC and OLED values");
+ puts("PASS: decay range/infinity, KICK TIME selector, six-slot FX, routing, bar resets, relative ADC and OLED values");
 }
