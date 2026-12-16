@@ -46,7 +46,8 @@ private:
             const uint8_t key=stack_[i];
             if(key==0)layers|=heldfx::BPF_HELD;
             if(key==8)layers|=heldfx::BPF_HELD; // step 9: random BPF held, no retrigger
-            if(key==9)layers|=heldfx::RATCHET;
+            // key 9 (pad 10): the sequencer plays the roll itself on the kick
+            // grid (SimpleSequencer microLaneTick), so no RATCHET layer is sent.
             if(key!=0 && key!=8 && key!=9)wire=key+1;
         }
         if(wire!=wireSelected_){wireSelected_=wire;pending_=true;}

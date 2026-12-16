@@ -112,7 +112,7 @@ Teensy MIDI OUT is pin 20 (Serial5 TX), through a standard MIDI driver circuit. 
 - **Mackie** is a two-stage desk-style drive. **Tube** is the v1.4.0 Tube again
 - Menu 3 on a KICK channel is Euclid again; it replaces only the kick generator's rhythm
 
-**Performance pads.** With the KICK channel selected, the step buttons play kick effects while held; on every other track they edit the pattern as normal. Most take effect from the next kick, so they stay on the beat.
+**Performance pads.** With the KICK channel selected, the step buttons play kick effects while held; on every other track they edit the pattern as normal (LIVE STEPS). In the acid back menu (FUNCTION + MENU2 on a synth row) a K4 push selects KICK MODE, where the step buttons are the kick pads on every channel; K3 there is ACID TIME, −20 to +20 ms for all Acid Seed rows (K3 push resets it to 0). Most pads take effect from the next kick, so they stay on the beat.
 
 | Step | While held |
 |---|---|
@@ -124,7 +124,7 @@ Teensy MIDI OUT is pin 20 (Serial5 TX), through a standard MIDI driver circuit. 
 | 7 | Rolls a random variation of the kick (the cue) |
 | 8 | **DRIVE**: Mackie/Tube flips, to full if it is below halfway, to clean if it is above |
 | 9 | Random BPF, held |
-| 10 | Ratchet: 1/4 → 1/8 → 1/16 → 1/32 across one bar |
+| 10 | Roll: 1/4 → 1/8 → 1/16 → 1/32 across one bar, played by the sequencer on the kick's own grid from the next beat |
 | 11 | Kick fades down over 2 s, back in ½ s |
 | 12 | Dub echo |
 | 13 | **GROUND SCREAM**: a crackle, half a second of silence, then a 50 Hz roar; kicks come back underneath after 4 s |
@@ -225,7 +225,7 @@ Saved patches from v1.3.0 load as before; the new effects start switched off.
 - Gate is gone for the kick: the Daisy never used it
 - Screen 2 shows the kick's waveform as a scope: the sweep's tight cycles at the front opening out onto the body. While a hit plays, a cursor runs across it in real time
 
-**Tail delay separates the punch from the bass.** The front of the kick plays as normal; with tail delay on, the tail, clean and distorted together, is held down and comes back in at the tail delay time, while it keeps running underneath. Back Menu 2 sets the punch end from 40–100 ms and the Reverb knob click selects a kick advance of up to 20 ms.
+**Tail delay separates the punch from the bass.** The front of the kick plays as normal; with tail delay on, the tail, clean and distorted together, is held down and comes back in at the tail delay time, while it keeps running underneath. Back Menu 2 sets the punch end from 40–100 ms and the Reverb knob click selects KICK TIME, which moves the kick −20 to +20 ms against the clock (see [KICK_MENU2.md](KICK_MENU2.md)).
 
 **One distortion dial.** On the mix page, **DIST** (pot 2) sets the Mackie and Tube levels together.
 

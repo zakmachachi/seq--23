@@ -36,7 +36,7 @@ private:
   SendCC send_ = nullptr;
   void* context_ = nullptr;
   uint8_t value_[CONTROL_COUNT] = {64,64,64,64,64,0};
-  uint8_t microtiming_ = 0;
+  uint8_t microtiming_ = 64; // KICK TIME, 64 = 0 ms (MicroTiming.h)
   bool microtimingSelected_ = false;
   bool compressorEnabled_ = false;
   bool cutoffEnabled_ = false;

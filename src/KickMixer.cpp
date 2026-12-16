@@ -1,5 +1,6 @@
 #include "KickMixer.h"
 #include "OledFlush.h"
+#include "MicroTiming.h"
 #include <stdio.h>
 
 namespace {
@@ -11,7 +12,9 @@ constexpr uint8_t CC_COMP_ENABLE = 69;
 constexpr uint8_t CC_ACID_DELAY_RATE = 108;
 constexpr uint8_t CC_CUTOFF_TIME = 71;
 constexpr uint8_t CC_CUTOFF_ENABLE = 72;
-constexpr uint8_t CC_KICK_MICROTIMING = 74; // Teensy scheduler setting, not sent to the Seed.
+// KICK TIME 0..127 (64 = 0 ms, -20..+20 ms). sendPerformanceCC() consumes it
+// as the kick lane's microtiming offset; it never reaches the Kick Seed.
+constexpr uint8_t CC_KICK_MICROTIMING = 74;
 
 int rateIndex(uint8_t value){
   static const uint8_t points[7]={0,21,42,64,85,106,127};
@@ -162,7 +165,7 @@ void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
   for(uint8_t i=0;i<CONTROL_COUNT;++i){
     uint8_t y=8+i*8;
     d.setCursor(0,y);d.print(i+1);d.print(' ');
-    d.print(i==REVERB&&microtimingSelected_?"KICK ADVANCE":names[i]);d.setCursor(83,y);
+    d.print(i==REVERB&&microtimingSelected_?"KICK TIME":names[i]);d.setCursor(83,y);
     if(i==TAIL_START){
       const uint8_t value=value_[i];
       const uint16_t ms=40+(uint16_t)value*60/127;
@@ -174,12 +177,12 @@ void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
       float db=value_[i]<=64?-15.f*(64.f-value_[i])/64.f:21.f*(value_[i]-64.f)/63.f;
       char text[10];snprintf(text,sizeof(text),"%+.1fdB",db);d.print(text);
     }else if(i==TAIL_HOLD){d.print((uint16_t)(2.f+58.f*value_[i]/127.f));d.print("ms");}
-    else if(i==REVERB&&microtimingSelected_){d.print('-');d.print(microtiming_*20u/127u);d.print("ms");}
+    else if(i==REVERB&&microtimingSelected_){char t[8];microtiming::Format(microtiming_,t);d.print(t);}
     else {d.print((uint16_t)value_[i]*100/127);d.print('%');}
   }
   d.setCursor(0,57);
   if(focus){d.print(compressorEnabled_?"3 CMP:ON":"3 CMP:OFF");d.print(" 5 CUT:");d.print(cutoffEnabled_?"ON":"OFF");}
-  else d.print(microtimingSelected_?"K3 CMP K5 CUT K6 ADV 0-20ms":"K3 CMP K5 CUT K6 CLICK=ADV");
+  else d.print(microtimingSelected_?"K6 KICK TIME +/-20ms":"K3 CMP K5 CUT K6=TIME");
   d.setTextWrap(true);oledFlush(d);
 }
 
