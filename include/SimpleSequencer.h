@@ -11,6 +11,7 @@
 #include "SoftSynthProtocol.h"
 #include "MotifPages.h"
 #include "MicroTiming.h"
+#include "GestaltProtocol.h"
 #include <EEPROM.h>
 // OLED
 #include <Wire.h>
@@ -299,6 +300,29 @@ class SimpleSequencer {
     bool synthMidiChannelInUse(uint8_t midiCh,uint8_t except) const;
     bool assignSynthMidiChannel(uint8_t ch);
     void cycleAudioMachine(uint8_t ch);
+    // GESTALT (GestaltProtocol.h): row 7 can become EXT RADS, the Kick Seed's
+    // audio-input RADS into PUMP. Its steps then send no MIDI at all; MENU 1 is
+    // RADS and MENU 2 is PUMP. K1 press on MENU 4 enters it, the first stop
+    // of row 7's audio cycle (NONE -> EXT RADS -> ACID -> HOOVER -> SCREECH).
+    static const uint8_t GESTALT_ROW = 6;
+    static const uint16_t GESTALT_ALL = 0x1FF;   // every CC, TABLE_HI first
+    static const uint16_t GESTALT_OFF = 0x1A3;   // TABLE pair, COMP, WARM, OUT
+    volatile bool gestaltMode = false;
+    uint16_t gestaltTable = gestalt::DEFAULT_TABLE; // 0 OFF, 1..512
+    // CC13..19: DRIVE, SRR, MIX, COMP, REL, WARM, OUT.
+    uint8_t gestaltValue[7] = {gestalt::DEFAULT_DRIVE, gestalt::DEFAULT_SRR, gestalt::DEFAULT_MIX,
+                               gestalt::DEFAULT_COMP, gestalt::DEFAULT_REL, gestalt::DEFAULT_WARM,
+                               gestalt::DEFAULT_OUT};
+    uint16_t gestaltPending = 0; // bit i: CC TABLE_HI+i still owed to the Seed
+    bool gestaltRow(uint8_t ch) const { return ch == GESTALT_ROW && gestaltMode; }
+    bool gestaltRadsPage() const { return activeMenu == 1 && gestaltRow(selectedChannel); }
+    bool gestaltPumpPage() const { return activeMenu == 6 && gestaltRow(selectedChannel); }
+    uint8_t gestaltWireValue(uint8_t i) const;
+    void queueGestaltCC(uint16_t mask);
+    void flushGestaltCC();
+    void adjustGestalt(uint8_t pot, int ticks);
+    void gestaltText(uint8_t row, char* name, char* value, char* note) const;
+    void drawGestaltView(Adafruit_SH1106G& d, bool focus);
     void syncKickHeldControls(uint8_t ch);
     void syncAudioMachine(uint8_t ch);
     volatile uint8_t synthCCValue[NUM_CHANNELS][128]={};
@@ -692,6 +716,11 @@ class SimpleSequencer {
       uint8_t savedKickTime;  // KICK TIME 0..127, 64 = 0 ms (+/-20 ms)
       uint8_t savedAcidTime;  // ACID TIME 0..127, 64 = 0 ms
       uint8_t savedStepMode;  // 0 LIVE STEPS, 1 KICK MODE
+      // v27: GESTALT, appended. Mode 1 = row 7 is EXT RADS; TABLE 0..512 as
+      // two bytes so no padding moves; then CC13..19 as gestaltValue[].
+      uint8_t savedGestaltMode;
+      uint8_t savedGestaltTableLo, savedGestaltTableHi;
+      uint8_t savedGestaltValue[7];
       // v16: the mix page's third slot is TAIL ATTACK (was the Tube gain);
       // no new fields, only a new meaning for an old one.
     };

@@ -14,6 +14,9 @@
 #include "effects/HeldFxEngine.h"
 #include "effects/KickBpfLfo.h"
 #include "../include/SoftSynthProtocol.h"
+#include "../include/GestaltProtocol.h"
+#include "effects/GestaltTables.h"
+#include "effects/Gestalt.h"
 
 using namespace daisy;
 
@@ -148,6 +151,11 @@ static constexpr float PI =
 // out of the mix instead.
 static constexpr float EXTERNAL_INPUT_1_GAIN = 1.00f;
 static InputGate external_input_gate;
+// GESTALT (RADS wave table destruction into the PUMP compressor) on EXT IN,
+// right behind the gate: everything after it, EXT KICK included, gets the
+// destroyed signal. CC11..19 (GestaltProtocol.h); all off until SEQ-23's
+// channel 7 is put in its EXT RADS mode. See effects/Gestalt.h.
+static gestalt::Engine gestalt_engine;
 // Input 2 is intentionally quarantined: leave the ADC channel disconnected
 // without allowing its floating/noisy pin to enter the external bus.
 static constexpr float EXTERNAL_INPUT_2_GAIN = 0.00f;
@@ -7325,6 +7333,7 @@ static void ServiceMacroFxButtonHold()
 }
 
 
+static uint8_t gestalt_table_hi=0;
 static bool HandleSixMacroCC(
     uint8_t cc,
     uint8_t value)
@@ -7340,6 +7349,20 @@ static bool HandleSixMacroCC(
 
     switch(cc)
     {
+        case gestalt::TABLE_HI: gestalt_table_hi=value; return true;
+        case gestalt::TABLE_LO:
+        {
+            const int table=(int(gestalt_table_hi)<<7)|value;
+            gestalt_engine.table=table>int(gestalt::TABLE_MAX)?int(gestalt::TABLE_MAX):table;
+            return true;
+        }
+        case gestalt::DRIVE: gestalt_engine.drive=value; return true;
+        case gestalt::SRR: gestalt_engine.srr=value; return true;
+        case gestalt::MIX: gestalt_engine.mix=value; return true;
+        case gestalt::COMP: gestalt_engine.comp=value; return true;
+        case gestalt::REL: gestalt_engine.rel=value; return true;
+        case gestalt::WARM: gestalt_engine.warm=value; return true;
+        case gestalt::OUT: gestalt_engine.out=value; return true;
         case 90: fx_bar_reset_mask=(fx_bar_reset_mask&~127u)|(value&127); return true;
         case 91: fx_bar_reset_mask=(fx_bar_reset_mask&127u)|((value&7u)<<7); return true;
         case 93: external_pitch_ratio=powf(2.f,(int(value)-64)/(value<64?64.f:63.f)); return true;
@@ -8499,6 +8522,7 @@ static void AudioCallback(
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
+        external = gestalt_engine.Process(external);
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
         KickVoiceOut voice, previous_voice;
@@ -9299,6 +9323,12 @@ int main(void)
 
     hw.Init();
     InitEuroOutputs();
+#if defined(__arm__)
+    // GESTALT's wave tables, if daisy-kick/gestalt-tables has put them in the
+    // QSPI flash (hw.Init leaves it memory-mapped). Without them RADS is off.
+    gestalt_engine.SetTables(gestalt::FindTables(
+        hw.qspi.GetData(gestalt::TABLES_QSPI_OFFSET)));
+#endif
 
 
     /*
@@ -9415,6 +9445,7 @@ int main(void)
          * ====================================================
          */
         ServiceMidi();
+        gestalt_engine.Sync();
 #if KICK_CPU_PROFILE && defined(__arm__)
         if(prof_snapshot_ready)
         {

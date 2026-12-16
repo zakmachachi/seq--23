@@ -181,6 +181,57 @@ See [KICK_MENU2.md](../KICK_MENU2.md), the current
 [analysis and auditions](analysis/reverb/README.md), and
 [host harness](host/README.md). Earlier `analysis/coherent/` is historical.
 
+## GESTALT on the audio input
+
+EXT IN can be destroyed by GESTALT: RADS (Geiger Counter-style wave table
+destruction: an 8-bit converter into one of 512 wave tables, with sample rate
+reduction) into PUMP (an SP-303 Vinyl Sim-style levelling compressor with a
+soft saturator). It is
+[GESTALT for Digitakt 1.0](https://github.com/ClaidArremer/digitakt-gestalt)
+by Robbie (GPL-2.0-or-later), its `rads.c` and `pump.c` (kept in
+`vendor/gestalt`) rearranged in `effects/Gestalt.h` to run a sample at a time
+in mono; `test/gestalt/run.sh` checks every output sample against the original
+C, integer for integer. It sits right behind the input gate, so the clocked
+pump, the mix and EXT KICK all get the destroyed signal.
+
+| CC (kick channel) | Control | Range |
+|---|---|---|
+| 11, 12 | TABLE, high then low 7 bits; applied on CC12 | 0 OFF, 1..512 |
+| 13 | DRIVE into the 8-bit converter | −12 to +51.5 dB, 24 = 0 dB |
+| 14 | SRR, sample rate reduction | 200 Hz to 48 kHz, 127 = off |
+| 15 | MIX, RADS dry/wet | 0..127 |
+| 16 | COMP: threshold, ratio and make-up together | 0 OFF, 1..127 |
+| 17 | REL: PUMP (fast) through GLUE to LEVEL (slow) | 0..127 |
+| 18 | WARM, saturation after the compressor | 0 OFF, 1..127 |
+| 19 | OUT, the chain's level | −32 to +6 dB, 64 = 0 dB |
+
+Everything is off at boot, and then the input passes bit for bit. On SEQ-23,
+channel 7 becomes the effect's page: MENU 4, K1 press takes it from NONE to
+EXT RADS (it then sends no MIDI), MENU 1 is RADS, MENU 2 is PUMP.
+
+The 512 wave tables are 131,072 bytes, the size of the Seed's whole internal
+flash, so they live in its QSPI flash chip (offset 0x700000, 16-byte header
+and checksum; `effects/GestaltTables.h`). **Each Kick Seed needs them written
+once**, before RADS can do anything:
+
+```sh
+make -C daisy-kick/gestalt-tables          # then flash build/gestalt_tables.bin by DFU
+```
+
+Let it run for a few seconds and read the Seed's LED: a slow, even blink (1 s
+on, 1 s off) means written and verified; a fast flicker means it failed. Then
+flash the kick firmware as usual. DFU updates of the kick firmware never touch
+the QSPI chip, so this is not repeated. Without the tables TABLE does nothing
+and PUMP still works.
+
+Cost: 6.8 KB of flash (the image is 128,460 of 131,072 bytes), under 2 KB of
+RAM, and on an emulated Cortex-M7 about 160 cycles a sample on average and
+320 in the worst 2-sample block, of 8,333: the kick's worst case goes from 69 %
+to 73 % of the budget. Not measured on the board.
+
+Because GESTALT is GPL-2.0-or-later, a kick firmware built with it can only be
+passed on under the GPL, with its source.
+
 ## MIDI and scheduling reliability
 
 USART3 receives into a 1024-entry interrupt-fed queue with its hardware FIFO

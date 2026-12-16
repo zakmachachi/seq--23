@@ -548,9 +548,18 @@ void SimpleSequencer::cycleAudioMachine(uint8_t ch){
   if(ch>=NUM_CHANNELS||ch==3)return;
   // NONE -> ACID -> HOOVER -> SCREECH -> NONE. The Acid Seed plays all
   // three again; non-Kick patterns can use them independently of the
-  // trigger generator selected on this row.
-  uint8_t next=(audioMachine[ch]+1)%AM_COUNT;
-  if(audioMachine[ch]==AM_NONE&&next!=AM_NONE&&!assignSynthMidiChannel(ch))return;
+  // trigger generator selected on this row. Row 7 has one more stop, first
+  // after NONE: EXT RADS (GESTALT on the Kick Seed's audio input), so one
+  // press makes a plain row 7 the effect row.
+  //   row 7: NONE -> EXT RADS -> ACID -> HOOVER -> SCREECH -> NONE
+  const bool fromGestalt=gestaltRow(ch);
+  const bool toGestalt=ch==GESTALT_ROW&&!fromGestalt&&audioMachine[ch]==AM_NONE;
+  const uint8_t previous=audioMachine[ch];
+  uint8_t next=toGestalt?(uint8_t)AM_NONE:(uint8_t)((previous+1)%AM_COUNT);
+  if(previous==AM_NONE&&next!=AM_NONE&&!assignSynthMidiChannel(ch)){
+    if(!fromGestalt)return;
+    next=AM_NONE; // no free synth lane: EXT RADS goes straight back to NONE
+  }
   uint32_t primask;
   __asm__ volatile ("mrs %0, primask" : "=r" (primask) :: "memory");
   __disable_irq();
@@ -563,12 +572,150 @@ void SimpleSequencer::cycleAudioMachine(uint8_t ch){
   }
   lastNotePlaying[ch]=255;noteOffTick[ch]=0;ratchetIntervalTicks[ch]=0;
   audioMachine[ch]=next;audioCyclePending[ch]=false;
-  if(ch!=4 && next==AM_NONE && midiChannel[ch]==softsynth::CHANNEL)
-    midiChannel[ch]=softsynth::CHANNEL_B;
-  if(next==AM_NONE)for(unsigned cc=0;cc<128;++cc)synthCCPending[ch][cc]=false;
+  if(previous!=AM_NONE&&next==AM_NONE){
+    if(ch!=4 && midiChannel[ch]==softsynth::CHANNEL)midiChannel[ch]=softsynth::CHANNEL_B;
+    for(unsigned cc=0;cc<128;++cc)synthCCPending[ch][cc]=false;
+  }
+  // Inside the same guard as the note-off above, so no step can sound in
+  // between: in EXT RADS the row sends no MIDI.
+  if(toGestalt)gestaltMode=true;
+  else if(fromGestalt)gestaltMode=false;
   __asm__ volatile ("msr primask, %0" :: "r" (primask) : "memory");
   kickMixMode=false;heldStep=-1;
-  syncAudioMachine(ch);
+  if(previous!=next)syncAudioMachine(ch);
+  // Entering sends the stored settings; leaving switches the effect off on
+  // the Seed and keeps them here.
+  if(toGestalt)queueGestaltCC(GESTALT_ALL);
+  else if(fromGestalt)queueGestaltCC(GESTALT_OFF);
+}
+
+// GESTALT CC i (TABLE_HI + i) as the Seed should have it. Outside EXT RADS
+// the effect is off: TABLE OFF, COMP and WARM OFF, OUT 0 dB.
+uint8_t SimpleSequencer::gestaltWireValue(uint8_t i) const {
+  const bool on=gestaltMode;
+  const uint16_t table=on?gestaltTable:gestalt::TABLE_OFF;
+  if(i==0)return uint8_t(table>>7);
+  if(i==1)return uint8_t(table&127);
+  const uint8_t cc=uint8_t(gestalt::TABLE_HI+i);
+  if(!on&&(cc==gestalt::COMP||cc==gestalt::WARM))return 0;
+  if(!on&&cc==gestalt::OUT)return 64;
+  return i-2<7?gestaltValue[i-2]&127:0;
+}
+
+// Through the kick CC path (sendPerformanceCC, which refuses while the UART is
+// short of room for a note), so a GESTALT move can never delay a kick. What is
+// refused stays pending for flushGestaltCC() from the foreground loop.
+void SimpleSequencer::queueGestaltCC(uint16_t mask){
+  gestaltPending|=mask&GESTALT_ALL;
+  flushGestaltCC();
+}
+
+void SimpleSequencer::flushGestaltCC(){
+  // Lowest CC first and stop at the first refusal, so TABLE_HI always goes
+  // out before the TABLE_LO that applies it.
+  while(gestaltPending){
+    const uint8_t i=(uint8_t)__builtin_ctz(gestaltPending);
+    if(!sendPerformanceCC(this,uint8_t(gestalt::TABLE_HI+i),gestaltWireValue(i)))return;
+    gestaltPending&=uint16_t(~(1u<<i));
+  }
+}
+
+// RADS: K1 TABLE, K2 DRIVE, K3 SRR, K4 MIX, K5 FAMILY. PUMP: K1 COMP, K2 REL,
+// K3 WARM, K4 OUT. Only a change is sent.
+void SimpleSequencer::adjustGestalt(uint8_t pot,int ticks){
+  if(gestaltRadsPage()){
+    if(pot==0||pot==4){
+      int t=gestaltTable;
+      if(pot==0)t=constrain(t+ticks,0,(int)gestalt::TABLE_MAX);
+      else if(t==gestalt::TABLE_OFF){if(ticks>0)t=1;} // FAMILY from OFF: the first table
+      else {
+        const int pos=(t-1)%gestalt::FAMILY_SIZE;
+        const int fam=constrain((t-1)/gestalt::FAMILY_SIZE+ticks,0,gestalt::FAMILY_COUNT-1);
+        t=fam*gestalt::FAMILY_SIZE+pos+1;
+      }
+      if(t==gestaltTable)return;
+      gestaltTable=(uint16_t)t;queueGestaltCC(3u);
+      return;
+    }
+    if(pot>3)return;
+    pot=uint8_t(pot-1); // DRIVE, SRR, MIX
+  }else if(gestaltPumpPage()){
+    if(pot>3)return;
+    pot=uint8_t(pot+3); // COMP, REL, WARM, OUT
+  }else return;
+  const uint8_t v=(uint8_t)constrain((int)gestaltValue[pot]+ticks,0,127);
+  if(v==gestaltValue[pot])return;
+  gestaltValue[pot]=v;queueGestaltCC(uint16_t(1u<<(pot+2)));
+}
+
+// One page row in musical units (row 0..5, RADS on MENU 1, PUMP on MENU 2).
+// name/value/note hold at least 16 chars; an empty name is an unused knob.
+void SimpleSequencer::gestaltText(uint8_t row,char* name,char* value,char* note) const {
+  name[0]=value[0]=note[0]=0;
+  auto db=[](char* out,int d10){snprintf(out,16,"%c%d.%ddB",d10<0?'-':'+',abs(d10)/10,abs(d10)%10);};
+  const uint16_t t=gestaltTable;
+  if(gestaltRadsPage()){
+    const uint8_t* v=gestaltValue;
+    switch(row){
+      case 0:strcpy(name,"TABLE");gestalt::TableLabel(t,value);
+        if(t)strcpy(note,gestalt::FamilyName(gestalt::Family(t)));
+        break;
+      case 1:strcpy(name,"DRIVE");db(value,gestalt::DriveDb10(v[0]));break;
+      case 2:{
+        strcpy(name,"SRR");const uint32_t hz=gestalt::SrrHz(v[1]);
+        if(v[1]>=127)strcpy(value,"OFF");
+        else if(hz<1000)snprintf(value,16,"%luHz",(unsigned long)hz);
+        else snprintf(value,16,"%lu.%lukHz",(unsigned long)(hz/1000),(unsigned long)(hz%1000/100));
+        break;
+      }
+      case 3:strcpy(name,"MIX");snprintf(value,16,"%u%%",unsigned(v[2])*100u/127u);break;
+      case 4:strcpy(name,"FAMILY");strcpy(value,t?gestalt::FamilyName(gestalt::Family(t)):"OFF");
+        if(t)snprintf(note,16,"%u/%u",unsigned(gestalt::Family(t))+1u,unsigned(gestalt::FAMILY_COUNT));
+        break;
+      default:break;
+    }
+  }else{
+    const uint8_t* v=gestaltValue+3;
+    switch(row){
+      case 0:strcpy(name,"COMP");if(v[0])snprintf(value,16,"%u",v[0]);else strcpy(value,"OFF");break;
+      case 1:strcpy(name,"REL");snprintf(value,16,"%u %s",v[1],gestalt::RelName(v[1]));break;
+      case 2:strcpy(name,"WARM");if(v[2])snprintf(value,16,"%u",v[2]);else strcpy(value,"OFF");break;
+      case 3:strcpy(name,"OUT");db(value,gestalt::OutDb10(v[3]));break;
+      default:break;
+    }
+  }
+}
+
+// Screen 1: the numbered list of the kick back menu (KickMixer::draw).
+// Screen 2: the knob last turned, large.
+void SimpleSequencer::drawGestaltView(Adafruit_SH1106G& d,bool focus){
+  const bool rads=gestaltRadsPage();
+  char name[16],value[16],note[16];
+  d.clearDisplay();d.setTextWrap(false);d.setTextColor(SH110X_WHITE);d.setTextSize(1);
+  if(!focus){
+    d.setCursor(0,0);d.print(rads?"EXT RADS  KICK IN":"EXT PUMP  KICK IN");
+    for(uint8_t i=0;i<6;++i){
+      gestaltText(i,name,value,note);
+      if(!name[0])continue;
+      const uint8_t y=8+i*8;
+      d.setCursor(0,y);d.print(i+1);d.print(' ');d.print(name);
+      d.setCursor(56,y);d.print(value); // row 5 names the family of row 1
+    }
+    d.setCursor(0,57);d.print(rads?"MENU2 PUMP  K5 FAMILY":"MENU1 RADS  64=0dB");
+  }else{
+    uint8_t row=lastTouchedPot>=0&&lastTouchedPot<6?uint8_t(lastTouchedPot):0;
+    gestaltText(row,name,value,note);
+    if(!name[0]){row=0;gestaltText(0,name,value,note);}
+    d.setCursor(2,1);d.print(rads?"RADS ":"PUMP ");d.print(name);
+    d.setTextSize(strlen(value)<=10?2:1);d.setCursor(2,16);d.print(value);d.setTextSize(1);
+    d.setCursor(2,38);d.print(note);
+    // Raw position: TABLE across its 512 tables, everything else 0..127.
+    const bool table=rads&&(row==0||row==4);
+    const int raw=table?gestaltTable:gestaltValue[rads?row-1:row+3];
+    const int full=table?gestalt::TABLE_MAX:127;
+    d.drawRect(2,50,124,6,SH110X_WHITE);d.fillRect(3,51,raw*122/full,4,SH110X_WHITE);
+  }
+  d.setTextWrap(true);oledFlush(d);
 }
 
 void SimpleSequencer::midiSendNoteOn(uint8_t channel,uint8_t note,uint8_t vel){
@@ -1159,8 +1306,11 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
 
   // --- Menu buttons ---
   if (i == MATRIX_BTN_MENU1_INDEX){
-    activeMenu = 1;  // Notes/Scale page
+    activeMenu = 1;  // Notes/Scale page (RADS on row 7 in EXT RADS)
     heldStep = -1; focusEncoder = 0;
+    // Opening a GESTALT page re-sends all nine, like the kick back menu does,
+    // so a power-cycled Seed gets its settings back.
+    if (gestaltRadsPage()) queueGestaltCC(GESTALT_ALL);
     Serial.print("MENU1 -> activeMenu=1 (Notes)"); Serial.println();
     return;
   }
@@ -1171,8 +1321,10 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     // performance page so the modifier can never strand you on the wrong one.
     kickMixMode = isFunctionHeld() && isKickChannel(selectedChannel);
     acidCompMode = isFunctionHeld() && synthMachine(selectedChannel);
-    if (!kickCCPage() && !kickMixPage() && !synthMachine(selectedChannel)) ensurePixi();
-    Serial.println(kickMixPage() ? "MENU2 -> Kick MIX (CH15)"
+    if (gestaltPumpPage()) queueGestaltCC(GESTALT_ALL); // PUMP page (see MENU1)
+    else if (!kickCCPage() && !kickMixPage() && !synthMachine(selectedChannel)) ensurePixi();
+    Serial.println(gestaltPumpPage() ? "MENU2 -> GESTALT PUMP (CH15)"
+                 : kickMixPage() ? "MENU2 -> Kick MIX (CH15)"
                  : kickCCPage()  ? "MENU2 -> Kick CC (CH15)"
                  : acidCompPage() ? "MENU2 -> Acid compressor" : "MENU2 -> Analog Outs");
     return;
@@ -1497,6 +1649,7 @@ void SimpleSequencer::readEncoders(){
   kickPerformance.service(millis());
   kickMixer.service(millis());
   flushFillCC();
+  flushGestaltCC();
   for(uint8_t ch=0;ch<NUM_CHANNELS;++ch)if(audioCyclePending[ch])cycleAudioMachine(ch);
   for(uint8_t ch=0;ch<NUM_CHANNELS&&MIDI_SERIAL.availableForWrite()>=124;++ch)if(synthMachine(ch))
     for(unsigned cc=0;cc<128&&MIDI_SERIAL.availableForWrite()>=124;++cc)
@@ -1557,6 +1710,7 @@ void SimpleSequencer::readEncoders(){
 // --- POT BUTTON PRESS HANDLER: Context-dependent actions -------
 void SimpleSequencer::onPotButtonPress(uint8_t pot){
   if (kickCCPage() || kickFxPage() || kickMixPage()) return; // Debounced edges handled by the kick components.
+  if (gestaltRadsPage() || gestaltPumpPage()) return; // GESTALT knobs have no push action
   if (acidCompPage()){
     if(pot==0){
       acidCompEnabled[selectedChannel]=!acidCompEnabled[selectedChannel];
@@ -1757,7 +1911,8 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
   static int potAcc[6] = {0,0,0,0,0,0};
   static uint8_t lastMenu = 0;
   static bool lastKickPage = false;
-  bool specialPage = kickCCPage() || kickFxPage() || kickMixPage() || acidCompPage();
+  bool specialPage = kickCCPage() || kickFxPage() || kickMixPage() || acidCompPage() ||
+                     gestaltRadsPage() || gestaltPumpPage();
   if (lastMenu != activeMenu || lastKickPage != specialPage){
     for (uint8_t i = 0; i < 6; i++) potAcc[i] = 0;
     lastMenu = activeMenu;
@@ -1771,6 +1926,11 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
   else if (activeMenu == 2) divTable = divEuclid;
   else if (activeMenu == 4) divTable = divTrigMachine;
   else if (activeMenu == 6) divTable = divAnalog;
+  // GESTALT: TABLE one table per detent (the acceleration covers 513 of
+  // them), 0..127 knobs as the synth pages, FAMILY slower.
+  static const uint8_t divGestaltRads[6] = {1, 2, 2, 2, 4, 1};
+  if (gestaltRadsPage()) divTable = divGestaltRads;
+  else if (gestaltPumpPage()) divTable = divAnalog;
   int dv = (pot < 6 && divTable[pot] > 0) ? (int)divTable[pot] : 1;
   potAcc[pot] += ticks;
   int forward = potAcc[pot] / dv;
@@ -1783,6 +1943,7 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
   // Track which pot was last actually rotated so screen 2 can focus on it.
   lastTouchedPot  = (int8_t)pot;
   lastPotTouchMs  = millis();
+  if(gestaltRadsPage() || gestaltPumpPage()){adjustGestalt(pot,ticks);return;}
   if(acidCompPage()){
     if(pot==0){
       acidCompAmount[selectedChannel]=constrain(int(acidCompAmount[selectedChannel])+ticks,0,127);
@@ -2333,10 +2494,17 @@ static const uint32_t SAVE_MAGIC_V25 = 13572491;
 // v26 appends signed KICK TIME / ACID TIME (64 = 0 ms) and the step-button
 // mode. A v25 kick value meant 0..20 ms of advance and maps to its negative.
 static const uint32_t SAVE_MAGIC_V26 = 13572492;
+// v27 appends GESTALT: row 7's EXT RADS flag and the eight settings. Older
+// images load with the mode off and the gestalt:: defaults.
+static const uint32_t SAVE_MAGIC_V27 = 13572493;
 
 void SimpleSequencer::saveState() {
   SaveData data;
-  data.magicNumber = SAVE_MAGIC_V26;
+  data.magicNumber = SAVE_MAGIC_V27;
+  data.savedGestaltMode = gestaltMode ? 1 : 0;
+  data.savedGestaltTableLo = (uint8_t)(gestaltTable & 0xFF);
+  data.savedGestaltTableHi = (uint8_t)(gestaltTable >> 8);
+  for (uint8_t i = 0; i < 7; i++) data.savedGestaltValue[i] = gestaltValue[i];
   data.savedKickPitch=kickPerformance.parameterValue(KickPerformance::PITCH);
   data.savedKickFx=kickPerformance.fxState();
   data.savedBpm = bpm;
@@ -2407,7 +2575,8 @@ void SimpleSequencer::saveState() {
 void SimpleSequencer::loadState() {
   SaveData data;
   EEPROM.get(0, data);
-  const bool isV26=data.magicNumber==SAVE_MAGIC_V26;
+  const bool isV27=data.magicNumber==SAVE_MAGIC_V27;
+  const bool isV26=isV27||data.magicNumber==SAVE_MAGIC_V26;
   const bool isV25=isV26||data.magicNumber==SAVE_MAGIC_V25;
   const bool isV24=isV25||data.magicNumber==SAVE_MAGIC_V24;
   const bool hasV23KickState=isV24||data.magicNumber==SAVE_MAGIC_V23;
@@ -2523,11 +2692,24 @@ void SimpleSequencer::loadState() {
     }
     microTimeUi[TG_ACID]=isV26&&data.savedAcidTime<=127?data.savedAcidTime:microtiming::UI_CENTRE;
     stepKickMode=isV26&&data.savedStepMode==1;
+    // GESTALT (v27). Anything older, or out of range, gets the defaults.
+    {
+      static const uint8_t defaults[7]={gestalt::DEFAULT_DRIVE,gestalt::DEFAULT_SRR,gestalt::DEFAULT_MIX,
+          gestalt::DEFAULT_COMP,gestalt::DEFAULT_REL,gestalt::DEFAULT_WARM,gestalt::DEFAULT_OUT};
+      const uint16_t table=(uint16_t)(data.savedGestaltTableLo|(data.savedGestaltTableHi<<8));
+      gestaltMode=isV27&&data.savedGestaltMode==1;
+      gestaltTable=isV27&&table<=gestalt::TABLE_MAX?table:gestalt::DEFAULT_TABLE;
+      for(uint8_t i=0;i<7;++i)
+        gestaltValue[i]=isV27&&data.savedGestaltValue[i]<=127?data.savedGestaltValue[i]:defaults[i];
+      if(gestaltMode)audioMachine[GESTALT_ROW]=AM_NONE; // EXT RADS is row 7's audio stop
+    }
     Serial.println("State loaded from EEPROM (v10).");
   } else {
     Serial.println("No saved state (v10) found. Booting blank.");
   }
   for(uint8_t c=0;c<NUM_CHANNELS;++c)if(synthMachine(c))syncAudioMachine(c);
+  // The Seed boots with GESTALT off, so only EXT RADS has anything to resend.
+  if(gestaltMode)queueGestaltCC(GESTALT_ALL);
 }
 
 // --- TRIGGER MACHINE WEIGHT TABLES ----------------------------------
@@ -3274,7 +3456,7 @@ void SimpleSequencer::onFunctionPressed(){
   } else if (kickMixPage()){
     kickMixer.saveTo(snapKickMix);
     snapKind = 3;
-  } else if (activeMenu == 1){
+  } else if (activeMenu == 1 && !gestaltRadsPage()){ // RADS knobs are not notes lanes
     captureChannel(snapBack, selectedChannel);
     snapKind = 1;
     armLaneRecording();
@@ -4036,6 +4218,7 @@ void SimpleSequencer::runEngine(){
 void SimpleSequencer::triggerChannel(uint8_t ch,uint8_t stepOverride,uint8_t pageOffset){
   // 1. THE NORMAL MUTE & FILL BLOCK — per-step values resolve via playIdx()
   if (muted[ch]) return;
+  if (gestaltRow(ch)) return; // EXT RADS: row 7's steps send no MIDI at all
   if(acidTriggerBlockHeld&&synthMachine(ch)&&!isKickChannel(ch))return;
   // A normal row-5 note can take over the mono MIDI-12 voice from a still
   // sounding kick follower; cancel its pending release before retriggering.
@@ -4400,6 +4583,7 @@ void SimpleSequencer::drawDisplay(){
     return;
   }
 
+  if (gestaltRadsPage() || gestaltPumpPage()){ drawGestaltView(display, false); return; }
   if (activeMenu == 1){ drawNotesView(); return; }
   if (activeMenu == 2){
     if(synthMachine(selectedChannel))drawSynthFxView();else drawEuclidView();
@@ -5957,7 +6141,7 @@ void SimpleSequencer::drawTrigMachineView(){
   }
 
   display.setCursor(2,55);display.print("A:");
-  display.print(audioMachine[ch]==AM_SCREECH?"SCREECH":audioMachine[ch]==AM_ACID?"ACID":audioMachine[ch]==AM_HOOVER?"HOOVER":"NONE");
+  display.print(gestaltRow(ch)?"EXT RADS":audioMachine[ch]==AM_SCREECH?"SCREECH":audioMachine[ch]==AM_ACID?"ACID":audioMachine[ch]==AM_HOOVER?"HOOVER":"NONE");
   display.setCursor(63,55);display.print("K1:PRESS");
   oledFlush(display);
 }
@@ -6328,6 +6512,7 @@ void SimpleSequencer::drawOverview(){
   uint32_t now = millis();
   uint8_t ch = (heldChannel >= 0) ? (uint8_t)heldChannel : selectedChannel;
 
+  if(heldChannel < 0 && (gestaltRadsPage() || gestaltPumpPage())){ drawGestaltView(display2, true); return; }
   if(activeMenu==2 && synthMachine(ch)){
     static const char* names[6]={"BAND-PASS","TUBE SEND","HIGH-PASS","CLOCK DELAY","REVERB","TRACK EROSION"};
     uint8_t focus=lastTouchedPot>=0?uint8_t(lastTouchedPot):0;
@@ -6352,10 +6537,10 @@ void SimpleSequencer::drawOverview(){
     oledFlush(display2);return;
   }
 
-  if(activeMenu==4 && synthMachine(ch)){
+  if(activeMenu==4 && (synthMachine(ch) || gestaltRow(ch))){
     static const char* patterns[TM_COUNT]={"OFF","KICK","HIHAT","SNARE","ANTIKICK","PERC","EUCLID"};
-    display2.setTextSize(1);display2.setCursor(2,1);display2.print("AUDIO MACHINE");
-    display2.setTextSize(2);display2.setCursor(2,12);display2.print(audioMachine[ch]==AM_SCREECH?"SCREECH":audioMachine[ch]==AM_ACID?"ACID":"HOOVER");
+    display2.setTextSize(1);display2.setCursor(2,1);display2.print(gestaltRow(ch)?"STEPS SEND NO MIDI":"AUDIO MACHINE");
+    display2.setTextSize(2);display2.setCursor(2,12);display2.print(gestaltRow(ch)?"EXT RADS":audioMachine[ch]==AM_SCREECH?"SCREECH":audioMachine[ch]==AM_ACID?"ACID":"HOOVER");
     display2.setTextSize(1);display2.setCursor(2,31);display2.print("PAT:");display2.print(patterns[trigMachine[ch]]);
     display2.setCursor(2,43);display2.print("K1 TURN: PATTERN");
     display2.setCursor(2,55);display2.print("K1 PRESS: AUDIO");oledFlush(display2);return;
@@ -6848,7 +7033,7 @@ bool SimpleSequencer::kickFxPage() const {
 }
 
 bool SimpleSequencer::kickCCPage() const {
-  return activeMenu == 6 && isKickChannel(selectedChannel) && !kickMixMode;
+  return activeMenu == 6 && isKickChannel(selectedChannel) && !kickMixMode && !gestaltPumpPage();
 }
 
 bool SimpleSequencer::acidCompPage() const {
@@ -6857,7 +7042,7 @@ bool SimpleSequencer::acidCompPage() const {
 
 // Function + MENU2 on the same KICK machine: the Daisy's output/mix stage.
 bool SimpleSequencer::kickMixPage() const {
-  return activeMenu == 6 && isKickChannel(selectedChannel) && kickMixMode;
+  return activeMenu == 6 && isKickChannel(selectedChannel) && kickMixMode && !gestaltPumpPage();
 }
 
 // Called from triggerChannel(), i.e. from the 1 ms engine ISR as well as the
@@ -6868,7 +7053,7 @@ bool SimpleSequencer::kickMixPage() const {
 // dialled-in count, because CC47 is global on the Daisy and would otherwise
 // keep whatever the last fill left behind.
 void SimpleSequencer::updateKickFillCC(uint8_t ch, uint8_t step){
-  if (step >= NUM_STEPS) return;
+  if (step >= NUM_STEPS || gestaltRow(ch)) return; // EXT RADS row: no step CCs
   uint8_t bpf = machineKickBpf[ch][step];
   uint8_t wantCount =
     (bpf < 4) ? KICK_COUNT_VALUES[bpf]
@@ -6883,7 +7068,9 @@ bool SimpleSequencer::isKickChannel(uint8_t ch) const {
 }
 
 bool SimpleSequencer::kickSeedRow(uint8_t ch) const {
-  return isKickChannel(ch) && outputMidiChannel(ch) == softsynth::KICK_CHANNEL;
+  // Row 7 in EXT RADS plays nothing, so it never stands in as the kick row
+  // (pad-10 roll hits, kick lane timing).
+  return isKickChannel(ch) && outputMidiChannel(ch) == softsynth::KICK_CHANNEL && !gestaltRow(ch);
 }
 
 // CC78 SWEEP TIME, CC79 TMOD and CC64 WAVE for the hit about to fire. SWEEP TIME follows
