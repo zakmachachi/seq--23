@@ -155,14 +155,28 @@ static std::vector<float> Hit(int note, float shape, float sweep, float wave, fl
     return RenderVoice(v, samples);
 }
 
-struct SweepResult { double tau_error = 0, worst_cents = 0, rise = 0; int used = 0; bool ok = true; };
+struct SweepResult { double tau_error = 0, worst_cents = 0, rise = 0; int used = 0, in_drop = 0; bool ok = true, fitted = false; };
 // Checks one rendered hit against the commanded drop.
 static SweepResult CheckSweep(const std::vector<float>& x, size_t onset, int note, double shape, double sweep, const char* what)
 {
     SweepResult r;
     const Ideal m = Commanded(note, shape, sweep);
     double peak = 0; for(float s : x) peak = std::max(peak, (double)fabsf(s));
-    auto cr = Crossings(x, onset + 1, x.size(), peak * 2e-4);
+    auto raw = Crossings(x, onset + 1, x.size() - 32, peak * 2e-4);
+    // Every component is a sine-phase harmonic, so the waveform is odd about
+    // each theta = k pi. Where strong harmonics (a saw plus SHAPE's 2nd/3rd
+    // hammer) make it cross three times there, the middle crossing is the
+    // exact one: keep it.
+    std::vector<Crossing> cr;
+    for(size_t i = 0; i < raw.size(); ++i)
+    {
+        if(i + 2 < raw.size() && cr.size() >= 2)
+        {
+            const double half = cr.back().t - cr[cr.size() - 2].t;
+            if(raw[i+2].t - raw[i].t < .6 * half){ cr.push_back({raw[i+1].t, raw[i].up}); i += 2; continue; }
+        }
+        cr.push_back(raw[i]);
+    }
     // Crossing k (k >= 1) is the k-th half cycle after the onset at theta = pi.
     std::vector<std::pair<double,double>> pts;
     std::vector<double> times;
@@ -177,19 +191,27 @@ static SweepResult CheckSweep(const std::vector<float>& x, size_t onset, int not
     for(size_t k = first; k < times.size(); ++k) pts.push_back({times[k], .5 * (double)(k + 1)});
     if(pts.size() < 8){ CHECK(false, "%s: only %zu crossings", what, pts.size()); r.ok = false; return r; }
     r.used = (int)pts.size();
+    // Pitch over whole periods (crossing k to k+2): a float phase accumulator
+    // rounds differently in each half of the cycle (~2e-5, 0.03 cent), which
+    // whole periods cancel.
     double prev_f = 1e9;
-    for(size_t k = first; k + 1 < times.size(); ++k)
+    for(size_t k = first; k + 2 < times.size(); ++k)
     {
-        const double f = .5 / (times[k+1] - times[k]) * kRate;
+        const double f = 1.0 / (times[k+2] - times[k]) * kRate;
         r.rise = std::max(r.rise, f / prev_f - 1.0);
         prev_f = f;
-        const double ideal = .5 / (m.TimeOf(.5*(k+2)) - m.TimeOf(.5*(k+1))) * kRate;
+        const double ideal = 1.0 / (m.TimeOf(.5*(k+3)) - m.TimeOf(.5*(k+1))) * kRate;
         r.worst_cents = std::max(r.worst_cents, fabs(1200.0 * log2(f / ideal)));
     }
-    if(m.b > 0)
+    // tau is only observable when the drop spans several measured crossings;
+    // a 1.6 ms drop under a 30..120 Hz note is over inside the first cycle,
+    // and there the cents check above still pins its total extra phase.
+    for(auto& p : pts) r.in_drop += p.first <= 3.0 * m.tau;
+    if(m.b > 0 && r.in_drop >= 6)
     {
         double a, b; const double tau = FitTau(pts, m.tau, a, b);
         r.tau_error = tau / m.tau - 1.0;
+        r.fitted = true;
     }
     return r;
 }
@@ -203,7 +225,9 @@ int main()
     const float waves[] = {0.f, .25f, .5f, .75f, 1.f};
     const float decays[] = {.2f, .5f, .9f};
     const int length = 28800; // 0.6 s
-    int cases = 0; double worst_tau = 0, worst_cents = 0, worst_rise = 0; int min_used = 1 << 30;
+    int cases = 0, fitted = 0; double worst_tau = 0, worst_cents = 0, worst_rise = 0; int min_used = 1 << 30;
+    char worst_cents_at[96] = "", worst_tau_at[96] = "";
+    double worst_lock = 0;
     for(int note : notes) for(float shape : shapes) for(float sweep : sweeps)
     for(float wave : waves) for(float decay : decays)
     {
@@ -211,13 +235,42 @@ int main()
         const auto x = Hit(note, shape, sweep, wave, decay, length);
         const size_t onset = Onset(x);
         CHECK(onset == KICK_VOICE_LATENCY_SAMPLES, "%s: onset at %zu", what, onset);
+        if(wave > 0.f)
+        {
+            // A saw or square with SHAPE's hammer can cross zero more than
+            // twice a cycle, so pitch is read from the sine render of the
+            // same hit, and WAVE must be locked to it: every one of the
+            // sine's zero crossings (theta = k pi) is a zero of the WAVE
+            // waveform too (sine-phase harmonics, band-limited edges at
+            // their midpoint), however far the drop has gone.
+            const auto sine = Hit(note, shape, sweep, 0.f, decay, length);
+            double peak = 0; for(float s : sine) peak = std::max(peak, (double)fabsf(s));
+            const auto cr = Crossings(sine, onset + 1, sine.size() - 32, peak * 2e-4);
+            double worst = 0; int checked = 0;
+            for(const auto& c : cr)
+            {
+                if(c.t < (double)onset + 24) continue;
+                double local = 0;
+                for(long k = (long)c.t - 64; k < (long)c.t + 64; ++k)
+                    if(k >= 0 && k < (long)x.size()) local = std::max(local, (double)fabsf(x[(size_t)k]));
+                if(local < peak * 1e-3) break;
+                worst = std::max(worst, fabs(SincAt(x, c.t)) / local); ++checked;
+            }
+            CHECK(checked > 8 && worst <= .01, "%s: WAVE off the sine's zero crossings by %.3f of the local peak (%d checked)", what, worst, checked);
+            worst_lock = std::max(worst_lock, worst);
+        }
+        else
+        {
         const SweepResult r = CheckSweep(x, onset, note, shape, sweep, what);
         if(!r.ok) continue;
-        CHECK(r.rise <= 2e-5, "%s: pitch rises by %.2e", what, r.rise);
+        CHECK(r.rise <= 2e-6, "%s: pitch rises by %.2e", what, r.rise);
         CHECK(fabs(r.tau_error) <= .02, "%s: fitted tau off by %.3f%%", what, 100 * r.tau_error);
         CHECK(r.worst_cents <= 3.0, "%s: %.3f cents from the exponential", what, r.worst_cents);
-        worst_tau = std::max(worst_tau, fabs(r.tau_error)); worst_cents = std::max(worst_cents, r.worst_cents);
+        fitted += r.fitted;
+        if(fabs(r.tau_error) > worst_tau){ worst_tau = fabs(r.tau_error); snprintf(worst_tau_at, sizeof worst_tau_at, "%s", what); }
+        if(r.worst_cents > worst_cents){ worst_cents = r.worst_cents; snprintf(worst_cents_at, sizeof worst_cents_at, "%s", what); }
         worst_rise = std::max(worst_rise, r.rise); min_used = std::min(min_used, r.used);
+        }
         // Run to run and hit to hit: a fresh render, and the same voice
         // retriggered both after it ended and in the middle of its decay.
         if(decay == .5f)
@@ -233,8 +286,10 @@ int main()
         }
         ++cases;
     }
-    printf("sweep grid: %d hits; fitted tau within %.4f%%, worst %.4f cents from the commanded exponential, worst rise %.1e (>= %d crossings each)\n",
-           cases, 100 * worst_tau, worst_cents, worst_rise, min_used);
+    printf("sweep grid: %d hits (note x SHAPE x SWEEP x WAVE x DECAY), >= %d crossings each\n", cases, min_used);
+    printf("  fitted tau within %.4f%% of commanded on %d hits whose drop spans >= 6 crossings (worst: %s)\n", 100 * worst_tau, fitted, worst_tau_at);
+    printf("  WAVE 0.25..1 renders zero at every sine crossing within %.4f of the local peak\n", worst_lock);
+    printf("  worst %.4f cents from the commanded exponential after the first cycle (%s); worst period-to-period rise %.1e\n", worst_cents, worst_cents_at, worst_rise);
 
     // TMOD leaves the first 100 ms alone; SHAPE 0 holds the note.
     {
@@ -251,29 +306,33 @@ int main()
 
     // ------------------------------------------------------- WAVE morph
     printf("WAVE   peak(100ms)  1-5kHz onset energy  fundamental\n");
-    for(int note : {36, 41, 46})
+    int morph_cases = 0;
+    for(int note : {36, 41, 46}) for(float shape : {.1f, .5f, 1.f}) for(float sweep : {0.f, .5f, 1.f})
     {
+        const bool table = note == 36 && shape == .5f && sweep == .5f;
         double peak0 = 0, band0 = 0, fund0 = 0;
         for(float wave : waves)
         {
-            const auto x = Hit(note, .5f, .5f, wave, .5f, 24000);
+            ++morph_cases;
+            const auto x = Hit(note, shape, sweep, wave, .5f, 36000);
             const size_t onset = Onset(x);
             double peak = 0; for(size_t i = onset; i < onset + 4800; ++i) peak = std::max(peak, (double)fabsf(x[i]));
             std::vector<C> spec(8192, 0.0); for(size_t i = 0; i < 4800; ++i) spec[i] = x[onset + i];
             Fft(spec); double band = 0;
             for(size_t k = 1; k < 4096; ++k){ const double hz = k * kRate / 8192; if(hz >= 1000 && hz <= 5000) band += std::norm(spec[k]); }
-            // Fundamental after the drop: Hann projection at the note, 100..400 ms.
-            C proj = 0; double wsum = 0; const size_t s0 = onset + 4800, n = 14400;
+            // Fundamental after the drop: Hann projection at the note, 300..600 ms.
+            C proj = 0; double wsum = 0; const size_t s0 = onset + 14400, n = 14400;
             for(size_t i = 0; i < n; ++i){ const double w = .5 - .5 * cos(2 * kPi * i / (n - 1));
                 proj += (double)x[s0 + i] * w * std::polar(1.0, -2 * kPi * NoteHz(note) * (double)(s0 + i) / kRate); wsum += w; }
             const double fund = 2 * std::abs(proj) / wsum;
             if(wave == 0.f){ peak0 = peak; band0 = band; fund0 = fund; }
-            if(note == 36) printf("%.2f   %.4f       %+6.2f dB            %+.3f dB\n", wave, peak, 10 * log10(band / band0), 20 * log10(fund / fund0));
-            CHECK(peak >= peak0 * (1 - 1e-6), "note %d WAVE %.2f: onset peak %.4f below the sine's %.4f", note, wave, peak, peak0);
-            CHECK(band >= band0 * (1 - 1e-6), "note %d WAVE %.2f: 1-5 kHz onset energy %.2f dB below the sine's", note, wave, 10 * log10(band / band0));
-            CHECK(fabs(20 * log10(fund / fund0)) <= .5, "note %d WAVE %.2f: fundamental moved %.3f dB", note, wave, 20 * log10(fund / fund0));
+            if(table) printf("%.2f   %.4f       %+6.2f dB            %+.3f dB\n", wave, peak, 10 * log10(band / band0), 20 * log10(fund / fund0));
+            CHECK(peak >= peak0 * (1 - 1e-6), "note %d shape %.1f sweep %.1f WAVE %.2f: onset peak %.4f below the sine's %.4f", note, shape, sweep, wave, peak, peak0);
+            CHECK(band >= band0 * (1 - 1e-6), "note %d shape %.1f sweep %.1f WAVE %.2f: 1-5 kHz onset energy %.2f dB below the sine's", note, shape, sweep, wave, 10 * log10(band / band0));
+            CHECK(fabs(20 * log10(fund / fund0)) <= .5, "note %d shape %.1f sweep %.1f WAVE %.2f: fundamental moved %.3f dB", note, shape, sweep, wave, 20 * log10(fund / fund0));
         }
     }
+    printf("WAVE morph: onset peak, 1-5 kHz onset energy and fundamental checked on %d hits\n", morph_cases);
     // Aliasing of a steady tone (non-integer fs / f0 so aliases fall between harmonics).
     for(int note : {36, 41, 46}) for(float wave : {.5f, 1.f})
     {
@@ -308,21 +367,27 @@ int main()
     auto release = [&](int note){ midi(0x80 | MIDI_CHANNEL_KICK, note, 0); };
     cc(CC_MACKIE_AMOUNT, 0); cc(CC_TUBE_AMOUNT, 0); cc(CC_BPF_LAYER_COUNT, 0);
     cc(CC_KICK_SHAPE_ABSOLUTE, .5f); cc(CC_KICK_SWEEP_TIME, .5f); cc(CC_DECAY_ABSOLUTE, .6f);
+    // Long enough between configurations for every tail to have ended.
+    const size_t settle = 5 * 48000;
     struct Mark { size_t at; };
     for(float wave : {0.f, 1.f}) for(int tail : {127, 0})
     {
         cc(CC_HARMONICS, wave); cc(CC_TAIL_DELAY_ABSOLUTE, tail / 127.f);
-        bus.clear(); render(48000, 16); // settle
+        bus.clear(); render(settle, 16);
         // Fresh hits with 2- and 16-sample blocks.
         std::vector<size_t> fresh;
-        for(int block : {2, 16}){ fresh.push_back(bus.size()); hit(43); render(960, block); release(43); render(4 * 48000 - 960, block); }
+        for(int block : {2, 16}){ fresh.push_back(bus.size()); hit(43); render(960, block); release(43); render(settle - 960, block); }
         const size_t latency = Onset(bus, fresh[0]) - fresh[0];
         std::vector<float> a(bus.begin() + (long)fresh[0], bus.begin() + (long)fresh[0] + 48000), b(bus.begin() + (long)fresh[1], bus.begin() + (long)fresh[1] + 48000);
         double diff = 0, peak = 0; for(size_t i = 0; i < a.size(); ++i){ diff = std::max(diff, (double)fabsf(a[i] - b[i])); peak = std::max(peak, (double)fabsf(a[i])); }
         CHECK(Onset(bus, fresh[1]) - fresh[1] == latency, "block size moved the onset");
         CHECK(diff <= 1e-6 * peak, "WAVE %.0f TAIL %d: 2- vs 16-sample blocks differ by %.2e", wave, tail, diff);
-        const SweepResult ra = CheckSweep(a, latency, 43, .5, .5, "callback fresh hit");
-        CHECK(ra.ok && fabs(ra.tau_error) <= .02 && ra.worst_cents <= 3.0, "callback hit: tau %.3f%%, %.3f cents", 100 * ra.tau_error, ra.worst_cents);
+        // The bus is not the bare voice (output filters add phase), so only
+        // monotonic pitch is asserted here; equality with fresh hits below.
+        // First 70 ms only: with TAIL at 0 the amp envelope cuts the hit at ~80 ms.
+        const std::vector<float> head(a.begin(), a.begin() + (long)(latency + 3360));
+        const SweepResult ra = CheckSweep(head, latency, 43, .5, .5, "callback fresh hit");
+        if(wave == 0.f) CHECK(ra.ok && ra.rise <= 2e-6, "callback hit: pitch rises by %.2e", ra.rise);
         const auto ref = Crossings(a, latency + 1, a.size(), peak * 2e-4);
         printf("callback WAVE %.0f TAIL %3d: latency %zu samples, 2 vs 16-sample blocks max diff %.2e, fitted tau %+.4f%%\n",
                wave, tail, latency, diff, 100 * ra.tau_error);
@@ -331,7 +396,7 @@ int main()
         for(double bpm : {120.0, 150.0, 185.0}) for(int block : {2, 16})
         {
             const size_t step = (size_t)lround(60.0 / bpm / 4 * kRate / 16) * 16;
-            bus.clear(); render(48000 * 4, block);
+            bus.clear(); render(settle, block);
             std::vector<size_t> at;
             for(int h = 0; h < 4; ++h){ at.push_back(bus.size()); hit(43); render(960, block); release(43); render(step - 960, block); }
             render(48000, block);

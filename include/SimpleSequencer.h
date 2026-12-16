@@ -207,7 +207,7 @@ class SimpleSequencer {
     // On Menu 1 a KICK channel's pots 2, 3 and 5 drive the Daisy's waveform,
     // sweep curve and sweep time instead of scale, spread and gate, and its
     // velocity is TUNE, a bipolar tail excursion with neutral 64.
-    uint8_t kickWave[NUM_CHANNELS];           // CC64: 0 sine .. 127 supersaw
+    uint8_t kickWave[NUM_CHANNELS];           // CC64: 0 sine, 64 saw, 127 square
     bool kickMenu1ReverbSelected[NUM_CHANNELS]; // Menu 1 knob 4 selects Pump or Reverb
     uint8_t kickSweepTime[NUM_CHANNELS];      // CC78 via sweepTimeCC: 64 = 1.00x, 0.65x..1.55x
     uint8_t kickTailMod[NUM_CHANNELS];          // CC79: 0 off; 1..127 resettable .125..16 Hz LFO

@@ -289,6 +289,7 @@ void drawKickShape(D& d, const KickShapeInputs& in, uint16_t white, uint16_t inv
     const float character = kickdaisy::smooth(shapeX * 5.f);
     const float hammer = sqrtf(shapeX);
     const float wave = in.shape ? in.wave / 127.f : 0.f;
+    float cycles = 0.f;
     for (int i = 0; i < n; i++){
       float ms = i * 1000.f / sr;
       float f = k.pitchHz(ms);
@@ -310,7 +311,9 @@ void drawKickShape(D& d, const KickShapeInputs& in, uint16_t white, uint16_t inv
                                     : 1.f - kickdaisy::smooth((t - .25f) / .75f);
         body += hammer * bump * (.24f*s2 - .13f*s3);
       }
-      body += kickdaisy::smooth(ms) * kickdaisy::waveLayer(phase, f / sr, wave, s1);
+      // WAVE enters at the first upward zero crossing, full one cycle later.
+      body += kickdaisy::smooth(cycles - .5f) * kickdaisy::waveLayer(phase, f / sr, wave, s1);
+      if (cycles < 2.f) cycles += f / sr;
       float y = .55f * k.envelope(ms) * body;
       int yy = mid - (int)lroundf(y * half);
       int x = (int)(127.f * ms / viewMs); if (x > 127) x = 127;

@@ -218,7 +218,7 @@ Saved patches from v1.3.0 load as before; the new effects start switched off.
 **The kick has been rebuilt from scratch.** It is one oscillator that starts the same way on every hit. Three things set its shape, the way they do on a dedicated drum machine: the **note** is the pitch the kick settles on, **DEPTH** is how far above that note the punch's pitch sweep starts, and **SHAPE** is how long the sweep lasts and how hard the front of the kick is.
 
 **Shape the kick from the Notes page.** On a KICK channel, Menu 1's knobs take on kick duties:
-- **WAVE** (pot 2) morphs the oscillator from a pure sine to a five-voice supersaw, drawn as a little waveform that bends from sine into saw as you turn it, the way Elektron's wave displays do. The bass stays exactly the same at every setting: WAVE only adds the saw's harmonics. The saws are locked to the sub the way the sine is, so the body never phases against it and every kick starts the same; only the top shimmers. Their buzz is kept above 250 Hz, a sine sub under a high-passed supersaw, so SHAPE's punch cuts through and the low end stays put at full WAVE
+- **WAVE** (pot 2) morphs the oscillator from a pure sine through a saw (middle) to a square (full), drawn as a little waveform that bends from sine into saw and then square as you turn it, the way Elektron's wave displays do. The bass stays exactly the same at every setting: WAVE only adds harmonics. It is the same oscillator as the sine, locked to it, so the body never phases against the sub and every kick starts the same. The strike's first half-cycle is always the plain swept sine, so SHAPE's punch stays on top and the low end stays put at full WAVE
 - **SWEEP TIME** (pot 5) stretches or shortens SHAPE's sweep, from 0.65x to 1.55x, and shows the result in milliseconds. It clicks into place at 1.00x on the way past, and its button snaps it straight back there. Record it under FUNCTION like any Notes-page knob and it changes per step
 - **DEPTH** (pot 6, formerly velocity) is where the sweep starts, 0 to 127: 0 is no sweep at all, 127 starts four octaves above the note
 - **CURVE** (pot 3) is how the sweep falls: turn it down for a snappy drop that settles fast (a hard tock), up for a pitch that hangs high and then falls (laser / boing). It clicks into place at the plain curve in the middle, and **FUNCTION + pot 3** snaps it back there. Drawn as a little falling curve
@@ -246,7 +246,7 @@ Saved patches from v1.3.0 load as before; the new effects start switched off.
 **Fixed**
 - A loud click whenever the kick's HPF was engaged: at the start of every hit it switched back to the unfiltered kick in a single sample
 - A tick on every hit when the tail was still sounding, getting louder as SUB went up
-- The supersaw phasing against the sub: its saws were detuned in Hz, so every harmonic drifted off the sub and swept through deep nulls over each tail
+- WAVE phasing against the sub: its old saws were detuned in Hz, so every harmonic drifted off the sub and swept through deep nulls over each tail (WAVE is now one phase-locked sine/saw/square oscillator)
 
 Saved patches from v1.2.0 load as before; the new controls start at their centre settings.
 

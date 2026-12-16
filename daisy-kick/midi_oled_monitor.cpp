@@ -1249,7 +1249,8 @@ struct KickBlepTable
             const double r = x / KICK_BLEP_HALF;
             const double window = bessel0(beta * sqrt(fmax(0.0, 1.0 - r * r))) / bessel0(beta);
             const double sinc = fabs(x) < 1e-12 ? 2.0 * cutoff
-                : sin(2.0 * 3.141592653589793 * cutoff * x) / (3.141592653589793 * x);
+                : sinf(static_cast<float>(2.0 * 3.141592653589793 * cutoff * x)) /
+                      (3.141592653589793 * x); // sinf: no double libm in FLASH
             return sinc * window;
         };
         double acc = 0.0;

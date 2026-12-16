@@ -11,6 +11,9 @@ trap 'rm -rf "$work"' EXIT
   -I "$root/daisy-kick/host/stubs" "$here/locked_core.cpp" -o "$work/locked_core"
 "$work/locked_core"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
+  -I "$root/daisy-kick/host/stubs" "$here/sweep.cpp" -o "$work/sweep"
+"$work/sweep"
+"${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/reliability.cpp" -o "$work/reliability"
 "$work/reliability"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
