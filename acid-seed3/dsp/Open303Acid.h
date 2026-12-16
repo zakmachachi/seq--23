@@ -106,6 +106,11 @@ struct Open303Acid {
             target=frequency;
         }
     }
+    // Instantaneous oscillator frequency (slide and pitch bend included), read
+    // back from the oscillator's phase increment at the 2x oversampled rate.
+    static float OscillatorHz(){
+        return float(Voice().oscillator.getIncrement()*(2.0*48000.0/2048.0));
+    }
     float Tick(){
         constexpr float slew=.0026f;
         cutoffState+=slew*(cutoff-cutoffState);
