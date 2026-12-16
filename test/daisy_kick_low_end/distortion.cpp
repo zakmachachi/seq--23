@@ -265,7 +265,7 @@ int main(int argc, char** argv)
         // Mackie. The old -68 was measured against a +33 dB EQ'd clean copy
         // that used to sit beside the distorted tone (35 %). The clean
         // layer is now the tone without EQ, at half level, and the same
-        // products read -52.6 against it. A 1.9 kHz sine with three bands
+        // products read -51.8 against it. A 1.9 kHz sine with three bands
         // stacked on it is not a kick: the kick rows stay below -85.
         {"ext 1.9k", "bpf max + mackie 127", -51, "3 BPF bands on the tone into Mackie (before -26)"},
         {"ext 5.3k", "bpf max + mackie 127", -75, "3 BPF bands on the tone into Mackie (before -61)"},

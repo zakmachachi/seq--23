@@ -1,17 +1,17 @@
-// The layered kick: EQ -> distortion -> 100 Hz high-pass, plus the clean kick.
+// The layered kick: EQ -> distortion, plus the clean kick beside it.
 //
 // Every model (Mackie, Tube, RAT) is wired the same way, see
-// MacroCharacterProcessor in the firmware. This checks the three things that
-// wiring promises, on the production code:
+// MacroCharacterProcessor in the firmware: the distorted kick at half level
+// plus the clean kick at half level, nothing filtering either. This checks
+// what that wiring promises, on the production code:
 //
-//   1. High-pass. The distorted layer alone (clean kick muted) has lost its
-//      fundamental below 100 Hz.
-//   2. Phase. Around the 100 Hz corner the distorted layer adds to the clean
-//      kick instead of cancelling it, for every model.
-//   3. The whole kick through the audio callback, MIDI in, 2-sample blocks:
-//      the sub falls smoothly with the amount to the clean kick's share and
-//      never below it, at every note; there is no hole in the body; and a
-//      model at amount 0 leaves the output bit-identical to no model.
+//   1. Phase. From 50 to 200 Hz the distorted layer adds to the clean kick
+//      instead of cancelling it, for every model.
+//   2. The whole kick through the audio callback, MIDI in, 2-sample blocks,
+//      at every note and amount: the sub never falls below the clean kick's
+//      share; the first 5 ms of the strike keep the clean kick's edge; there
+//      is no hole in the body; and a model at amount 0 leaves the output
+//      bit-identical to no model.
 //
 //   layering            check
 //   layering --report   print the table only
@@ -95,6 +95,12 @@ static double Tone(const float* x, size_t n, double hz)
     return 2 * sqrt(re * re + im * im) / norm;
 }
 static double Db(double ratio){ return 20 * log10(ratio + 1e-30); }
+static double Peak(const std::vector<float>& x, size_t from, size_t to)
+{
+    double peak = 0;
+    for(size_t i = from; i < to; ++i) peak = std::max(peak, (double)fabsf(x[i]));
+    return peak;
+}
 // Lowest 10 ms rms level of x relative to ref between 10 and 150 ms.
 static double Dip(const std::vector<float>& x, const std::vector<float>& ref)
 {
@@ -133,24 +139,13 @@ int main(int argc, char** argv)
     report = argc > 1 && !strcmp(argv[1], "--report");
     const float clean_level = MacroCharacterProcessor::CLEAN_KICK_LEVEL;
 
-    // 1. High-pass: the distorted layer alone.
-    printf("distorted layer alone, fundamental re the input sine (dB):\n");
-    for(int model = 1; model <= 3; ++model)
-    {
-        const double at50 = Db(StageTone(model, 50, false)), at65 = Db(StageTone(model, 65, false)),
-                     at400 = Db(StageTone(model, 400, false));
-        printf("  %-6s  50 Hz %+6.1f   65 Hz %+6.1f   400 Hz %+6.1f\n", kModel[model], at50, at65, at400);
-        CHECK(at50 <= at400 - 18.0, "%s: 50 Hz is only %.1f dB under 400 Hz in the distorted layer", kModel[model], at400 - at50);
-        CHECK(at65 <= at400 - 10.0, "%s: 65 Hz is only %.1f dB under 400 Hz in the distorted layer", kModel[model], at400 - at65);
-    }
-
-    // 2. Phase: with the clean kick in, the fundamental is never below the
-    // clean kick's own share around the corner.
+    // 1. Phase: with the clean kick in, the fundamental is never below the
+    // clean kick's own share.
     printf("layered, fundamental re the clean kick's share (dB):\n");
     for(int model = 1; model <= 3; ++model)
     {
         printf("  %-6s", kModel[model]);
-        for(double hz : {70.0, 85.0, 100.0, 120.0, 150.0, 200.0})
+        for(double hz : {50.0, 70.0, 100.0, 120.0, 150.0, 200.0})
         {
             const double gain = Db(StageTone(model, hz, true) / clean_level);
             printf("  %3.0f Hz %+5.1f", hz, gain);
@@ -159,35 +154,32 @@ int main(int argc, char** argv)
         printf("\n");
     }
 
-    // 3. Whole kicks through the callback.
-    printf("whole kick re the kick with no model (dB): sub = fundamental in the tail, dip = lowest 10 ms level in 10-150 ms\n");
+    // 2. Whole kicks through the callback.
+    printf("whole kick re the kick with no model (dB): sub = fundamental in the tail, edge = peak of the first 5 ms, dip = lowest 10 ms level in 10-150 ms\n");
     for(int note : {30, 36, 41, 43, 46})
     {
         const double f0 = 440.0 * pow(2.0, (note - 69) / 12.0);
         const std::vector<float> ref = Kick(0, 0, note);
         const double ref_sub = Tone(ref.data() + 7200, 12000, f0);
+        const double ref_edge = Peak(ref, 0, 240);
         for(int model = 1; model <= 3; ++model)
         {
             printf("  note %d (%3.0f Hz) %-6s", note, f0, kModel[model]);
-            double previous = 0.3, full = 0;
-            double subs[4]; int k = 0;
             for(int amount : {32, 64, 96, 127})
             {
                 const std::vector<float> x = Kick(model, amount, note);
-                const double sub = Db(Tone(x.data() + 7200, 12000, f0) / ref_sub), dip = Dip(x, ref);
-                printf(" | %3d: sub %+5.1f dip %+5.1f", amount, sub, dip);
-                subs[k++] = sub; full = sub;
-                CHECK(sub <= previous + 0.3, "note %d %s %d: sub rises with the amount (%.1f after %.1f dB)", note, kModel[model], amount, sub, previous);
-                CHECK(dip >= -9.5, "note %d %s %d: hole in the body, %.1f dB", note, kModel[model], amount, dip);
-                previous = sub;
+                const double sub = Db(Tone(x.data() + 7200, 12000, f0) / ref_sub), dip = Dip(x, ref),
+                             edge = Db(Peak(x, 0, 240) / ref_edge);
+                printf(" | %3d: sub %+5.1f edge %+5.1f dip %+5.1f", amount, sub, edge, dip);
+                // The clean kick's share alone is -6 dB at full amount; the
+                // distorted layer may add to it, never take from it.
+                const double share = Db(1.0 - (1.0 - clean_level) * amount / 127.0);
+                CHECK(sub >= share - 0.5, "note %d %s %d: sub %.1f dB, under the clean kick's share of %.1f dB", note, kModel[model], amount, sub, share);
+                CHECK(sub <= 3.0, "note %d %s %d: sub %.1f dB above the kick with no model", note, kModel[model], amount, sub);
+                CHECK(edge >= share - 0.5, "note %d %s %d: the first 5 ms peak %.1f dB, under the clean kick's share of %.1f dB", note, kModel[model], amount, edge, share);
+                CHECK(dip >= share - 1.5, "note %d %s %d: hole in the body, %.1f dB (clean share %.1f dB)", note, kModel[model], amount, dip, share);
             }
             printf("\n");
-            // At full amount the sub is the clean kick's share (-6 dB at
-            // 0.50) plus whatever in-phase fundamental the distorted layer
-            // still carries; never less.
-            CHECK(full >= Db(clean_level) - 0.3 && full <= 0.0, "note %d %s: sub at full amount %.1f dB, clean share %.1f dB", note, kModel[model], full, Db(clean_level));
-            for(int i = 0; i < 3; ++i)
-                CHECK(subs[i] >= full - 0.3, "note %d %s: sub dips to %.1f dB at a part amount, %.1f dB at full", note, kModel[model], subs[i], full);
         }
     }
 
@@ -212,6 +204,6 @@ int main(int argc, char** argv)
 
     if(report) return 0;
     if(failures){ printf("layering: %d FAILED checks\n", failures); return 1; }
-    printf("layering: high-pass, phase and whole-kick checks pass for Mackie, Tube and RAT\n");
+    printf("layering: phase and whole-kick checks pass for Mackie, Tube and RAT\n");
     return 0;
 }

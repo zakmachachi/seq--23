@@ -79,10 +79,10 @@ all three centre frequencies, active or stored. The Mackie path restores the
 older body/presence shaping and dual-stage overload, with each nonlinear stage
 oversampled and the 48-sample wet latency matched by the clean path. The
 Mackie, Tube and RAT are wired the same way: the model takes the whole EQ'd
-kick, its output is high-passed at 100 Hz (24 dB/octave), and the clean kick
-(no EQ, no distortion) is layered back in at half level for the sub and the
-strike, phase-matched to the high-pass with an all-pass. The model's amount
-fades from the EQ'd kick alone to this layered kick. The tail gate starts at the adjustable back-menu time, cuts to zero
+kick and returns it full band at half level, and the clean kick (no EQ, no
+distortion) is layered in beside it at half level for the sub and the
+strike, with no filter on either layer. The model's amount fades from the
+EQ'd kick alone to this layered kick. The tail gate starts at the adjustable back-menu time, cuts to zero
 over 3 ms, holds for the selected gap, then reopens over 3 ms. The output pump
 ducks for about 90 ms (80 ms hold and an 8 ms return) so bass returns directly
 behind the punch. The Kick Back Menu 2 Reverb knob click selects the 0–20 ms

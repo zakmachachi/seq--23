@@ -1867,21 +1867,6 @@ struct Biquad
         a1 = -2.0f * c / a0;
         a2 = (1.0f - alpha) / a0;
     }
-
-
-    void SetAllpass(float frequency,
-                    float q)
-    {
-        float w0 = TWO_PI * frequency / SAMPLE_RATE;
-        float alpha = sinf(w0) / (2.0f * q);
-        float a0 = 1.0f + alpha;
-
-        b0 = (1.0f - alpha) / a0;
-        b1 = -2.0f * cosf(w0) / a0;
-        b2 = 1.0f;
-        a1 = b1;
-        a2 = b0;
-    }
 };
 
 // First-order, smoothed HPF for the temporary kick gestures. Cutoff and wet
@@ -5273,43 +5258,21 @@ struct MacroCharacterProcessor
 {
     /* Every model is wired the same way:
      *
-     *   kick --> EQ ("BPF") --> distortion --> high-pass 100 Hz --+--> out
-     *     |                                                       |
-     *     +---------- clean kick x CLEAN_KICK_LEVEL --------------+
+     *   kick --> EQ ("BPF") --> distortion x DISTORTED_KICK_LEVEL --+--> out
+     *     |                                                         |
+     *     +---------- clean kick x CLEAN_KICK_LEVEL ----------------+
      *
-     * The distortion takes the whole EQ'd kick. Its output loses everything
-     * below 100 Hz, and the kick as the voice made it (no EQ, no distortion)
-     * supplies the sub and the strike instead. The model's amount fades
-     * from the EQ'd kick alone (0) to this layered kick (full).
+     * The distortion takes the whole EQ'd kick and returns it full band.
+     * The kick as the voice made it (no EQ, no distortion) is layered in
+     * beside it for the sub and the strike. The model's amount fades from
+     * the EQ'd kick alone (0) to this layered kick (full).
      *
-     * The high-pass is two Butterworth sections in series (24 dB/octave,
-     * Linkwitz-Riley), and the clean side passes a second-order all-pass
-     * at the same corner. That all-pass has exactly the high-pass's phase,
-     * so the two layers are in phase at every frequency and add; without
-     * it they are in antiphase at 100 Hz and cancel while the pitch sweep
-     * passes the corner, or for good on a kick tuned there. One 12 dB
-     * section needs no all-pass but leaves the distorted fundamental of a
-     * 65 Hz kick only 8 dB down and 120 degrees off the clean one.
-     *
-     * The all-pass is on the whole clean side (EQ'd kick and clean kick)
-     * while a model is in use, and fades in over 10 ms when the amount
-     * leaves zero; at zero nothing here runs.
-     *
-     * Levels: with both at 0.50 and a model at full amount, a 65 Hz kick
-     * at the default decay peaks within 1 dB of the kick with no model
-     * (up to +3 dB on a held tail), and its fundamental sits 4.5 to 6 dB
-     * under that kick's. */
-    static constexpr float RETURN_HIGHPASS_HZ = 100.0f;
+     * There is no high-pass on the distorted layer and no filter on the
+     * clean one. A 100 Hz high-pass here cancels against the clean kick
+     * around its corner unless the clean kick is phase-rotated to match,
+     * and that rotation flattens the first 5 ms of the strike by 5 dB. */
     static constexpr float CLEAN_KICK_LEVEL = 0.50f;
     static constexpr float DISTORTED_KICK_LEVEL = 0.50f;
-    Biquad return_highpass_a, return_highpass_b, clean_allpass;
-    float layer_phase = 0.0f;   // 0 = dry untouched, 1 = dry through the all-pass
-    bool layer_idle = true;
-    void ResetLayer()
-    {
-        return_highpass_a.Reset(); return_highpass_b.Reset();
-        clean_allpass.Reset(); layer_phase = 0.0f; layer_idle = true;
-    }
     MacroMackieProcessor mackie;
     MacroTubeProcessor tube;
     RatDistortion rat;
@@ -5389,10 +5352,6 @@ struct MacroCharacterProcessor
         transition_gain = 1.0f;
         character_switch_pending = false;
         character_switch_target_model = active_model;
-        return_highpass_a.SetHighpass(RETURN_HIGHPASS_HZ, 0.70710678f);
-        return_highpass_b.SetHighpass(RETURN_HIGHPASS_HZ, 0.70710678f);
-        clean_allpass.SetAllpass(RETURN_HIGHPASS_HZ, 0.70710678f);
-        ResetLayer();
     }
 
     void Trigger()
@@ -5509,23 +5468,12 @@ struct MacroCharacterProcessor
                            : active_model==2 ? rat_amount_smoothed
                            : mackie_amount_smoothed;
         float selected = dry_input;
-        const bool engaged = amount > CHARACTER_HEAVY_PROCESS_EPSILON;
-        if(engaged || layer_phase > 0.0f)
+        if(amount > CHARACTER_HEAVY_PROCESS_EPSILON)
         {
-            layer_idle = false;
-            constexpr float phase_step = 1.0f / (SAMPLE_RATE * 0.010f);
-            layer_phase = engaged ? fminf(1.0f, layer_phase + phase_step)
-                                  : fmaxf(0.0f, layer_phase - phase_step);
-            const float clean = dry_input +
-                (plain_input * CLEAN_KICK_LEVEL - dry_input) * amount;
-            const float turned = clean_allpass.Process(clean);
-            const float high = return_highpass_b.Process(
-                return_highpass_a.Process(distorted));
-            selected = clean + (turned - clean) * layer_phase +
-                       high * (DISTORTED_KICK_LEVEL * amount);
+            const float layered = distorted * DISTORTED_KICK_LEVEL +
+                                  plain_input * CLEAN_KICK_LEVEL;
+            selected = dry_input + (layered - dry_input) * amount;
         }
-        else if(!layer_idle)
-            ResetLayer();
         constexpr float transition_step = 1.0f / (SAMPLE_RATE * 0.010f);
 
         if(switch_state == SwitchState::FADE_TO_ZERO)
@@ -8534,10 +8482,9 @@ static void AudioCallback(
 
         /* Mackie-channel order: the three-band EQ ("BPF") sits ahead of the
          * distortion and pushes its bands into it, as a desk's EQ pushes
-         * the stage after it. The distorted kick is high-passed at 100 Hz
-         * and the clean kick is layered back in under it (see
-         * MacroCharacterProcessor); with every model at zero the EQ is
-         * heard on the clean kick. */
+         * the stage after it. The clean kick is layered back in beside
+         * the distorted one (see MacroCharacterProcessor); with every
+         * model at zero the EQ is heard on the clean kick. */
         const float banded = macro_bpf_bank.Process(raw);
         PROF_END(PROF_BPF);
         const float plain = plain_alignment.Process(raw);
