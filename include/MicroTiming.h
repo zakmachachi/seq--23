@@ -173,6 +173,9 @@ struct Lane {
     if(ahead>int32_t(MAX_LEAD))return false;             // early clamp
     if(-ahead>=int32_t(MAX_LAG))return true;             // late clamp
     if(offsetUs>=0 && ahead>0)return false;              // late/zero: never predict
+    // Never predict past a clock that has stopped arriving (external clock
+    // lost without a Stop): a live clock's newest tick is under a period old.
+    if(ahead>0 && int32_t(now-c.stamp[c.tick%RING])>2*c.PeriodUs())return false;
     return int32_t(now-(c.Time(next)+uint32_t(offsetUs)))>=0;
   }
   // A step serial is played at most once per lane.

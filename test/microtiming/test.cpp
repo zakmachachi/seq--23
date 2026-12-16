@@ -353,6 +353,39 @@ int main(){
   // 9) Transport stopped: no roll.
   {Sim s;s.rollHeld=true;s.stop();s.serviceLane(0);assert(s.fires.empty()&&!s.lane.active);}
 
+  // External clock lost without a Stop while the lane runs early: the lane
+  // must not keep predicting into the silence, and after the firmware's
+  // fallback (step grid restarted, microStart(resume)) every step of the new
+  // grid is played exactly once.
+  {
+    Clock c;Lane l;const uint32_t P=20833,OFFSET=uint32_t(-20000);
+    uint32_t t=BASE;c.Start(t,0,P,0);l.Arm(0,false,0);
+    uint32_t tick=0,lastTickAt=t;uint8_t phase=0;
+    std::vector<uint32_t> played;int lateTicks=0;
+    auto poll=[&](uint32_t now){
+      l.Service(c,now,int32_t(OFFSET),[&](uint32_t n){
+        if(int32_t(now-lastTickAt)>int32_t(2*P+POLL))++lateTicks;
+        uint32_t s;if(c.Boundary(n,s)&&l.ClaimStep(s))played.push_back(s);});};
+    for(int k=1;k<=40;++k){ // 40 ticks: the clock dies two ticks before a step
+      t+=P;++tick;if(++phase>=6)phase=0;
+      c.Tick(tick,t,phase==0,true);lastTickAt=t;
+      for(uint32_t k=0;k<=P/POLL;++k)poll(t+k*uint32_t(POLL));
+    }
+    const size_t before=played.size();
+    for(uint32_t k=0;k<2100000u/POLL;++k)poll(t+P+k*uint32_t(POLL));
+    assert(lateTicks==0);                 // nothing replayed into the silence
+    assert(played.size()<=before+1);      // at most the step already due
+    // Fallback: grid restarts at this tick, lanes re-arm as on Continue.
+    t+=2100000u;phase=0;played.clear();
+    c.Start(t,tick,P,0);l.Arm(tick+1u,true,0);
+    for(int k=1;k<=18;++k){
+      t+=P;++tick;if(++phase>=6)phase=0;
+      c.Tick(tick,t,phase==0,false);lastTickAt=t;
+      for(uint32_t k=0;k<=P/POLL;++k)poll(t+k*uint32_t(POLL));
+    }
+    assert(played.size()>=3);
+    for(size_t i=0;i<played.size();++i)assert(played[i]==uint32_t(i+1)); // 1,2,3.. once each
+  }
   printf("PASS: microtiming internal worst %lld us (bound %llu), external early worst %lld us (bound %lld), "
          "clamp, tempo change, start/stop, live offset sweep, pad-10 roll grid/merge/mute\n",
          (long long)worstInternal,(unsigned long long)POLL-1,(long long)worstExternalEarly,(long long)EXT_EARLY_BOUND);

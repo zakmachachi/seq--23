@@ -1072,6 +1072,11 @@ void SimpleSequencer::readButtons(){
 // Called when a debounced press is detected
 void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   uint8_t i = matrixIndex(row, col);
+  // Five quick Function taps save the patch. A press that used Function as a
+  // modifier (Function + Page, + Menu, + step...) breaks the run, so cycling
+  // pages can never trigger a save.
+  static uint8_t fnTapCount=0;
+  if(i != MATRIX_BTN_FUNCTION_INDEX && isFunctionHeld())fnTapCount=0;
   if(kickPadScope())heldStep=-1;
 
 
@@ -1104,7 +1109,7 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
   // Function flips that step's Fill state (0 = normal, 1 = fill-only).
   // Also: 5 quick taps in a row (no step held) saves the patch to EEPROM.
   if (i == MATRIX_BTN_FUNCTION_INDEX){
-    static uint8_t fnTapCount=0;static uint32_t fnLastTapMs=0;
+    static uint32_t fnLastTapMs=0;
     const uint32_t now=millis();
     if(now-fnLastTapMs>2000)fnTapCount=0;
     fnLastTapMs=now;
@@ -3695,6 +3700,8 @@ void SimpleSequencer::microStart(uint32_t nowMicros,bool external,bool resume){
   microClock.Start(nowMicros,absoluteTickCounter,(uint32_t)(2500000.0f/eff),0);
   microPosCur.step=currentStep;microPosCur.page=globalPage;microPosPrev=microPosCur;
   kickRoll.Reset();
+  // A fresh start resets the tick counter: drop ratchets scheduled before it.
+  if(!resume)for(uint8_t ch=0;ch<NUM_CHANNELS;++ch)ratchetIntervalTicks[ch]=0;
   for(uint8_t g=0;g<TG_COUNT;++g){
     microLanePos[g]=microPosCur;
     if(!laneWanted(g)){microLane[g].Disarm();continue;}
@@ -3749,7 +3756,10 @@ void SimpleSequencer::microLaneTick(uint8_t g,uint32_t n){
       noteOffTick[ch]=0;lastNotePlaying[ch]=255;
     }
     if(ratchetIntervalTicks[ch]>0 && n>=ratchetNextTick[ch]){
-      if(n<ratchetEndTick[ch]){
+      // While pad 10 is rolling, the roll is the kick's ratchet: a step
+      // ratchet firing as well would double a roll hit on the same tick.
+      if(g==TG_KICK && kickRoll.state==2)ratchetIntervalTicks[ch]=0;
+      else if(n<ratchetEndTick[ch]){
         midiSendNoteOn(mch,ratchetPitch[ch],100);
         lastNotePlaying[ch]=ratchetPitch[ch];
         uint32_t offOffset=ratchetIntervalTicks[ch]/2;
@@ -3784,6 +3794,9 @@ bool SimpleSequencer::microLaneStep(uint8_t g,const PlayPos& pos){
   const uint16_t savedStep=currentStep;const uint8_t savedPage=globalPage;
   currentStep=pos.step;globalPage=pos.page;
   bool fired=false;
+  // Kick knob loops follow the kick's own (shifted) step, so their CCs keep
+  // the same relation to the hit as at 0 ms.
+  if(g==TG_KICK){laneStepPending=currentStep;laneStepDirty=true;}
   if(g==TG_KICK)clearKickOffbassSlot(currentStep);
   else triggerKickOffbass(currentStep);
   // Pad 1 + pad 10: only the roll sounds (the Seed's own mute would also
@@ -3946,6 +3959,9 @@ void SimpleSequencer::runEngine(){
       externalMidiClockActive = false;
       midiStepTickCounter = 0;
       validTicks = 0; tickIndex = 0;
+      // The step grid restarts here; re-sync the microtiming lanes to it so
+      // an early lane cannot be left holding a step the new grid still owes.
+      if (isRunning) microStart(nowMicros, false, true);
       // restart internal hardware timer if needed
       if (isRunning && !midiTimerRunning){
         float eff = (float)bpm * rateCurrent;
@@ -3964,8 +3980,10 @@ void SimpleSequencer::runEngine(){
       currentStep = (currentStep + 1) % NUM_STEPS;
       // Record/replay of the kick motion lane happens in loop(), so the kick
       // controller's MIDI queue is never touched from this ISR.
-      laneStepPending = currentStep;
-      laneStepDirty = true;
+      if (!microLane[TG_KICK].active){
+        laneStepPending = currentStep;
+        laneStepDirty = true;
+      }
       if (currentStep == 0){
         // Just wrapped a full 16-step bar. Wraps at 12 (lcm of 1..4) so every
         // channel plays its own pages in order (3 pages: 1,2,3,1,...).
@@ -5511,6 +5529,9 @@ void SimpleSequencer::drawAnalogSubmenu(){
 }
 
 void SimpleSequencer::clearTrack(uint8_t ch) {
+  // Pattern length has no knob since the Pages menu went; a cleared track
+  // always returns to the full 16 steps (old saves may hold a shorter one).
+  numSteps[ch] = NUM_STEPS;
   // Clear every page slot for this channel
   for (uint16_t s = 0; s < TOTAL_STEPS; s++) {
     steps[ch][s] = false;
