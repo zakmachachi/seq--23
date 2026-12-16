@@ -130,9 +130,9 @@ static void CeilingGrid()
         ++configs;
     }
     printf("ceiling: %zu configurations, %.1f s at 185 BPM: DAC peak max %.4f (%.2f dBFS, %s), "
-           "final clamp %u, soft ceiling active %.3f%% of 4x samples, deepest limiting %.1f dB\n",
+           "final clamp %u, soft ceiling active %.3f%% of samples, deepest limiting %.1f dB\n",
            configs, samples / kRate, worst, Db(worst), worst_name.c_str(), clamps,
-           100.0 * ceiling_samples / (4.0 * samples), Db(lowest_gain));
+           100.0 * ceiling_samples / (double)samples, Db(lowest_gain));
     CHECK(worst <= .96, "DAC peak %.4f above the 0.955 ceiling plus decimation margin", worst);
 }
 

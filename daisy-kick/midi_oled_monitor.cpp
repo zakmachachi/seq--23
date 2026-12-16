@@ -49,6 +49,28 @@ struct DiagStats
 static DiagStats diag_accum, diag_snapshot;
 static volatile bool diag_snapshot_ready = false;
 
+// Bench build only (make OPT="-O2 -DKICK_CPU_PROFILE=1"): cycle counts per
+// stage of the audio callback on USB serial, once a second, split into
+// blocks with the character stage running ("on") and shed ("shed"). The
+// shed threshold is raised to 97% so the true cost shows.
+#ifndef KICK_CPU_PROFILE
+#define KICK_CPU_PROFILE 0
+#endif
+#if KICK_CPU_PROFILE && defined(__arm__)
+enum { PROF_PRE, PROF_VOICE, PROF_BPF, PROF_CHAR, PROF_FX, PROF_COMP, PROF_LIMIT, PROF_SECTIONS };
+struct ProfBucket { uint64_t sum[PROF_SECTIONS]; uint64_t total; uint32_t blocks, max_block; };
+struct ProfStats { ProfBucket bucket[2]; uint32_t samples; };
+static ProfStats prof_accum, prof_snapshot;
+static volatile bool prof_snapshot_ready = false;
+static uint32_t prof_mark, prof_block[PROF_SECTIONS];
+#define PROF_START() (prof_mark = DWT->CYCCNT)
+#define PROF_END(s) do { const uint32_t prof_now = DWT->CYCCNT; \
+    prof_block[s] += prof_now - prof_mark; prof_mark = prof_now; } while(0)
+#else
+#define PROF_START() ((void)0)
+#define PROF_END(s) ((void)0)
+#endif
+
 
 // Eurorack interface logic outputs (3.3 V): D12/header pin 13 and D3/pin 4.
 // Use external protected/level-shifted trigger drivers where 5 V is required.
@@ -4548,13 +4570,25 @@ struct MackieOversampling
     // Clears only the decimator, keeping the interpolator primed.
     void ClearOutput(){ for(float& h:output_history)h=0.f; output_pos=0; }
     void Push(float x){ if(--input_pos<0)input_pos=24; input_history[input_pos]=input_history[input_pos+25]=x; }
+    // Both filters keep four independent partial sums: one running sum
+    // chains every multiply-accumulate behind the one before it, which on
+    // the Seed cost about as much as the arithmetic itself.
     float Upsample(int phase)
     {
-        float y=0.f;
-        for(int k=phase,j=0;k<97;k+=4,++j)
-            y+=MACKIE_FIR[k]*input_history[input_pos+j];
+        // Taps phase, phase+4, ...: 24 of them, plus tap 96 on phase 0.
+        const float* h=input_history+input_pos;
+        const float* c=MACKIE_FIR+phase;
+        float a0=0.f,a1=0.f,a2=0.f,a3=0.f;
+        for(int j=0;j<24;j+=4)
+        {
+            a0+=c[4*j]*h[j];
+            a1+=c[4*j+4]*h[j+1];
+            a2+=c[4*j+8]*h[j+2];
+            a3+=c[4*j+12]*h[j+3];
+        }
+        float y=(a0+a1)+(a2+a3);
+        if(phase==0)y+=MACKIE_FIR[96]*h[24];
         return 4.f*y; // interpolation gain once; power-of-two scaling is exact
-
     }
     float Downsample(float x, bool emit)
     {
@@ -4563,9 +4597,15 @@ struct MackieOversampling
         if(!emit)return 0.f;
         // Symmetric taps: 49 multiplies instead of 97.
         const float* h=output_history+output_pos;
-        float y=MACKIE_FIR[48]*h[48];
-        for(int k=0;k<48;++k)y+=MACKIE_FIR[k]*(h[k]+h[96-k]);
-        return y;
+        float a0=MACKIE_FIR[48]*h[48],a1=0.f,a2=0.f,a3=0.f;
+        for(int k=0;k<48;k+=4)
+        {
+            a0+=MACKIE_FIR[k]*(h[k]+h[96-k]);
+            a1+=MACKIE_FIR[k+1]*(h[k+1]+h[95-k]);
+            a2+=MACKIE_FIR[k+2]*(h[k+2]+h[94-k]);
+            a3+=MACKIE_FIR[k+3]*(h[k+3]+h[93-k]);
+        }
+        return (a0+a1)+(a2+a3);
     }
 };
 struct CharacterAlignment
@@ -4591,14 +4631,17 @@ static RatKneeAdaa rat_knee;
                            smoothed control signal, so the VCA multiply is
                            not a waveshaper and needs no oversampling.
      x OUTPUT_KICK_TRIM, + EXT IN passthrough, x line gain (CC53)
-     OutputLimiterCeiling  look-ahead peak limiter and soft ceiling inside
-                           a 4x island (97-tap 21 kHz Kaiser up/down, the
-                           Mackie's filter), then a final clamp at 1.0 that
-                           the tests show is never reached.
+     OutputLimiterCeiling  look-ahead peak limiter at 48 kHz, a soft ceiling
+                           behind it as a guard, then a final clamp at 1.0
+                           that the tests show is never reached.
 
-   The limiter needs no added latency: the island's interpolator already
-   delays the signal by 12 samples, so the gain computed from the undelayed
-   input finishes its 9-sample duck before the peak reaches the multiply.
+   The limiter delays the signal 12 samples ahead of its gain multiply, so
+   the gain computed from the undelayed input finishes its 9-sample duck
+   before the peak arrives: sample peaks never pass -1 dBFS and the waveform
+   is never bent, which is why this stage is not oversampled. (It first ran
+   inside a 4x FIR island; on the Seed that cost more than any distortion
+   model and tripped the character shed. Only the waveshapers - Mackie,
+   Tube, RAT - run oversampled.)
    Latency of the stage: 24 samples (0.5 ms), constant in every setting.
    ============================================================ */
 
@@ -4719,8 +4762,8 @@ struct KickBusCompressor
 };
 static KickBusCompressor kick_bus_compressor;
 
-// Peak limiter + soft ceiling, 4x oversampled. Zero defaults (Reset() sets
-// the unity gains) so the object, with its filter history, stays in .bss.
+// Look-ahead peak limiter + guard ceiling. Zero defaults (Reset() sets the
+// unity gains) so the object, with its delay lines, stays in .bss.
 struct OutputLimiterCeiling
 {
     static constexpr float LIMIT = 0.891f;        // -1 dBFS (sample and half-sample peaks)
@@ -4730,13 +4773,14 @@ struct OutputLimiterCeiling
     static constexpr uint32_t BUCKET_SAMPLES = 432; // 3 x 9 ms peak buckets
     static constexpr float RELEASE_A = 0.000208f; // 100 ms
     static constexpr float RELEASE_HYSTERESIS = 1.0593f; // 0.5 dB
-    MackieOversampling os;
+    static constexpr int LOOKAHEAD = 12;          // samples; the same again after the gain
+    float before[LOOKAHEAD], after[LOOKAHEAD];
     float peak[3], box1[SMOOTH], box2[SMOOTH];
     uint32_t bucket_age;
-    int bucket, box_pos;
+    int bucket, box_pos, delay_pos;
     float x1, x2, x3, held, gain_previous;
-    // Diagnostics read by the tests: samples where the soft ceiling bent the
-    // 4x signal, where the final clamp acted, and the deepest limiter gain.
+    // Diagnostics read by the tests: samples where the soft ceiling acted,
+    // where the final clamp acted, and the deepest limiter gain.
     uint32_t ceiling_samples, final_clamps;
     float lowest_gain;
     void Reset()
@@ -4784,10 +4828,10 @@ struct OutputLimiterCeiling
         if(required <= held) held = required;
         else if(required >= 1.0f || required > held * RELEASE_HYSTERESIS)
             held = held > 0.9999f ? required : held + (required - held) * RELEASE_A;
-        // Two 5-sample moving averages: a smooth 9-sample duck. The 4x
-        // interpolator delays the signal 12 samples, so every gain averaged
+        // Two 5-sample moving averages: a smooth 9-sample duck. The signal
+        // is delayed 12 samples ahead of the multiply, so every gain averaged
         // into the multiply that meets a peak already includes that peak's
-        // requirement: base-rate peaks cannot pass LIMIT, with no added delay.
+        // requirement: sample peaks cannot pass LIMIT.
         box1[box_pos] = held;
         float a = 0.0f; for(float v : box1) a += v;
         box2[box_pos] = a * (1.0f / SMOOTH);
@@ -4795,14 +4839,16 @@ struct OutputLimiterCeiling
         g *= 1.0f / SMOOTH;
         if(++box_pos == SMOOTH) box_pos = 0;
         if(g < lowest_gain) lowest_gain = g;
-        os.Push(x);
-        float out = 0.0f;
-        for(int phase = 0; phase < 4; ++phase)
-        {
-            const float phase_gain = gain_previous + (g - gain_previous) * float(phase + 1) * 0.25f;
-            const float y = os.Downsample(SoftCeiling(os.Upsample(phase) * phase_gain), phase == 0);
-            if(phase == 0) out = y;
-        }
+        // The limiter only rides the gain: nothing here bends the waveform,
+        // so it runs at 48 kHz. (It ran inside a 4x FIR island; that cost
+        // more CPU than any distortion model and tripped the character
+        // shed on the Seed.) The soft ceiling stays as a guard that the
+        // look-ahead keeps idle; the total delay is still 24 samples.
+        const float ahead = before[delay_pos];
+        before[delay_pos] = x;
+        float out = after[delay_pos];
+        after[delay_pos] = SoftCeiling(ahead * g);
+        if(++delay_pos == LOOKAHEAD) delay_pos = 0;
         gain_previous = g;
         // Last resort: never reached in the tested grid (final_clamps == 0).
         if(!(fabsf(out) <= 1.0f))
@@ -5023,6 +5069,29 @@ struct MacroTubeProcessor
      * 1/a - log1p(a d/(1+a v0))/(a^2 d), accurate for any step d. Delays
      * half a 4x sample.
      */
+    // log1p for the antiderivative below. newlib's log1pf cost about 600
+    // cycles a sample across the two stages; this is 2 atanh(x/(2+x)) after
+    // folding 1+x to [0.75, 1.5), relative error below 4e-7 for x > -1.
+    static float Log1p(float x)
+    {
+        float offset = 0.0f;
+        if(x > 0.5f || x < -0.25f)
+        {
+            float y = 1.0f + x; // rounding is harmless here: |x| is not small
+            uint32_t bits;
+            memcpy(&bits, &y, sizeof bits);
+            int exponent = int((bits >> 23) & 0xFFu) - 127;
+            bits = (bits & 0x007FFFFFu) | 0x3F800000u;
+            float mantissa;
+            memcpy(&mantissa, &bits, sizeof mantissa);
+            if(mantissa >= 1.5f){ mantissa *= 0.5f; ++exponent; }
+            x = mantissa - 1.0f;
+            offset = float(exponent) * 0.69314718f;
+        }
+        const float s = x / (2.0f + x), s2 = s * s;
+        return offset + 2.0f * s * (1.0f + s2 * (0.33333333f + s2 * (0.2f +
+               s2 * (0.14285714f + s2 * 0.11111111f))));
+    }
     struct TriodeStage
     {
         static constexpr float A = 2.2f, B = 0.55f;
@@ -5036,9 +5105,19 @@ struct MacroTubeProcessor
         }
         static float Integral(float v, float r)
         {
-            return v >= 0.0f ? v / A - log1pf(A * v) / (A * A) : v * v / (r + 1.0f);
+            return v >= 0.0f ? v / A - Log1p(A * v) / (A * A) : v * v / (r + 1.0f);
         }
-        float Process(float x, float bias)
+        // The plate curve at the operating point. The bias only moves with
+        // the blocking envelope (milliseconds), so the caller evaluates this
+        // once per 48 kHz sample, not per 4x sample: its square root and
+        // division were a quarter of the stage's cost.
+        static float Rest(float bias)
+        {
+            return bias >= 0.0f
+                ? bias / (1.0f + A * bias)
+                : bias / sqrtf(1.0f + B * bias * bias);
+        }
+        float Process(float x, float bias, float rest)
         {
             const float v = x + bias;
             const float r = v < 0.0f ? sqrtf(1.0f + B * v * v) : 1.0f;
@@ -5046,15 +5125,26 @@ struct MacroTubeProcessor
             float plate;
             if(v < 0.0f && v0 < 0.0f) plate = (v + v0) / (r + r0);
             else if(v >= 0.0f && v0 >= 0.0f)
-                plate = fabsf(d) > 1e-6f
-                    ? 1.0f / A - log1pf(A * d / (1.0f + A * v0)) / (A * A * d)
-                    : 0.5f * (v + v0) / (1.0f + A * 0.5f * (v + v0));
+            {
+                // With s = a d/(2 + a (v+v0)) the log above is 2 atanh(s) =
+                // 2 s (1 + Q), Q = s^2/3 + s^4/5 + ..., and the mean becomes
+                // ((v+v0) - 2 Q/a)/(2 + a (v+v0)): one division, no
+                // cancellation, and the midpoint value as d -> 0.
+                const float sum = v + v0;
+                const float inv = 1.0f / (2.0f + A * sum);
+                const float s = A * d * inv;
+                if(fabsf(s) < 0.2f)
+                {
+                    const float s2 = s * s;
+                    const float q = s2 * (0.33333333f + s2 * (0.2f +
+                                    s2 * (0.14285714f + s2 * 0.11111111f)));
+                    plate = (sum - (2.0f / A) * q) * inv;
+                }
+                else // a large step between two 4x samples: the general form
+                    plate = 1.0f / A - Log1p(A * d / (1.0f + A * v0)) / (A * A * d);
+            }
             else plate = (Integral(v, r) - Integral(v0, r0)) / d;
             v0 = v; r0 = r;
-            float rest =
-                bias >= 0.0f
-                ? bias / (1.0f + A * bias)
-                : bias / sqrtf(1.0f + B * bias * bias);
             return -(plate - rest);
         }
     };
@@ -5111,13 +5201,15 @@ struct MacroTubeProcessor
         constexpr float dc_r = 0.99983747f; // 5 Hz at 192 kHz
         constexpr float post_a = 0.218f; // two poles at approximately 7.5 kHz
         float decimated=0.0f;
+        const float rest_1 = TriodeStage::Rest(TUBE_STAGE1_BIAS - block_1 * TUBE_BLOCKING_DEPTH);
+        const float rest_2 = TriodeStage::Rest(TUBE_STAGE2_BIAS - block_2 * TUBE_BLOCKING_DEPTH);
         for(int phase=0;phase<4;++phase)
         {
             float x=os.Upsample(phase)*TUBE_INPUT_GAIN;
 
             /* Stage 1, with its bias dragged down by grid current. */
             float bias_1 = TUBE_STAGE1_BIAS - block_1 * TUBE_BLOCKING_DEPTH;
-            float s1 = stage_1.Process(x, bias_1);
+            float s1 = stage_1.Process(x, bias_1, rest_1);
 
             float grid_current_1 = fmaxf(0.0f, x + bias_1);
             block_1 +=
@@ -5131,7 +5223,7 @@ struct MacroTubeProcessor
             float x2 = (s1 - couple_mid) * TUBE_INTERSTAGE_GAIN;
 
             float bias_2 = TUBE_STAGE2_BIAS - block_2 * TUBE_BLOCKING_DEPTH;
-            float s2 = stage_2.Process(x2, bias_2);
+            float s2 = stage_2.Process(x2, bias_2, rest_2);
 
             float grid_current_2 = fmaxf(0.0f, x2 + bias_2);
             block_2 +=
@@ -8115,6 +8207,7 @@ static void AudioCallback(
 #if defined(__arm__)
     uint32_t cycle_start=DWT->CYCCNT;
 #endif
+    PROF_START();
     ServiceEuroOutputs(static_cast<uint32_t>(size));
 
     /* Raw 909 path: source -> optional three-band BPF / character model ->
@@ -8292,6 +8385,7 @@ static void AudioCallback(
         (param_tube_gain_target - param_tube_gain) * PARAM_GAIN_SLEW;
     macro_bpf_bank.Update(static_cast<unsigned>(size));
 
+    PROF_END(PROF_PRE);
     for(size_t i = 0; i < size; ++i)
     {
         external_kick_mode_mix +=
@@ -8351,13 +8445,16 @@ static void AudioCallback(
         float raw = voice.punch +
                     (external_pumped - voice.punch) * external_kick_mode_mix;
         if(!std::isfinite(raw)) raw = 0.0f;
+        PROF_END(PROF_VOICE);
 
         /* The resonant BPF is in the kick's own path, ahead of the dry /
          * character split: audible with the character at zero, and still
          * driven into Mackie/Tube/RAT. */
         const float banded = macro_bpf_bank.Process(raw);
+        PROF_END(PROF_BPF);
         float dry = clean_alignment.Process(banded);
         float output_sample = macro_character_processor.ProcessWet(dry, banded);
+        PROF_END(PROF_CHAR);
 
         output_sample = held_fx_engine.ProcessKick(output_sample);
         output_sample = macro_whole_kick_reverse.Process(output_sample);
@@ -8474,16 +8571,19 @@ static void AudioCallback(
             kick_overlay_hpf_x1 = kick_overlay_hpf_y1 = 0.f;
         }
         output_sample += overlay_high;
+        PROF_END(PROF_FX);
         // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim,
-        // EXT IN, line gain, then the 4x limiter/ceiling. EXT IN remains a
+        // EXT IN, line gain, then the limiter/ceiling. EXT IN remains a
         // live passthrough when EXT KICK is off; its pump is the same clocked
         // sidechain, but no kick-only FX or the compressor touches it.
         output_sample = kick_bus_compressor.Process(output_sample,
             kick_comp_amount, kick_comp_enabled);
+        PROF_END(PROF_COMP);
         output_sample *= OUTPUT_KICK_TRIM;
         output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
         output_sample = output_limiter.Process(output_sample);
+        PROF_END(PROF_LIMIT);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
         out[KICK_OUTPUT_CHANNEL][i] = output_sample;
         out[EXTERNAL_OUTPUT_CHANNEL][i] = output_sample;
@@ -8512,11 +8612,27 @@ static void AudioCallback(
     if(raw_elapsed > audio_max_cycles) audio_max_cycles = raw_elapsed;
     uint32_t raw_budget = uint32_t(SystemCoreClock / 48000u * size);
     if(raw_elapsed > raw_budget) ++audio_overruns;
+#if KICK_CPU_PROFILE
+    {
+        PROF_END(PROF_FX);
+        ProfBucket& b = prof_accum.bucket[character_shed_active ? 1 : 0];
+        for(int s = 0; s < PROF_SECTIONS; ++s){ b.sum[s] += prof_block[s]; prof_block[s] = 0; }
+        b.total += raw_elapsed; ++b.blocks;
+        if(raw_elapsed > b.max_block) b.max_block = raw_elapsed;
+        prof_accum.samples += size;
+        if(prof_accum.samples >= 48000u && !prof_snapshot_ready)
+        {
+            prof_snapshot = prof_accum;
+            prof_accum = ProfStats{};
+            prof_snapshot_ready = true;
+        }
+    }
+#endif
     // Leaky count of near-deadline blocks: 8 net slow blocks shed the
     // character stage for 2 s. This timing excludes libDaisy's own DMA and
     // conversion work around the callback, hence 80% rather than 100%.
     static unsigned near_deadline_blocks = 0;
-    if(raw_elapsed > raw_budget / 5u * 4u)
+    if(raw_elapsed > raw_budget / 100u * (KICK_CPU_PROFILE ? 97u : 80u))
     {
         if(++near_deadline_blocks >= 8u)
         {
@@ -9174,6 +9290,8 @@ int main(void)
        -------------------------------------------------------- */
 
 #if defined(__arm__)
+    if(KICK_CPU_PROFILE)
+        hw.usb_handle.Init(UsbHandle::FS_INTERNAL);
     if(KICK_USB_DIAGNOSTICS)
         hw.StartLog(false); // never waits for a host: plays without USB
 #endif
@@ -9194,6 +9312,46 @@ int main(void)
          * ====================================================
          */
         ServiceMidi();
+#if KICK_CPU_PROFILE && defined(__arm__)
+        if(prof_snapshot_ready)
+        {
+            // Formatted by hand and sent straight to the CDC port: the
+            // logger's printf does not fit in flash next to the USB stack.
+            static ProfStats p;
+            static char text[420];
+            p = prof_snapshot;
+            prof_snapshot_ready = false;
+            char* w = text;
+            auto str = [&w](const char* t){ while(*t) *w++ = *t++; };
+            auto num = [&w](uint32_t v){ char d[10]; int n = 0;
+                do { d[n++] = char('0' + v % 10u); v /= 10u; } while(v);
+                while(n) *w++ = d[--n]; };
+            str("cpu t="); num(System::GetNow() / 1000u);
+            str(" clk="); num(SystemCoreClock / 1000000u);
+            str("MHz budget="); num(SystemCoreClock / 48000u);
+            str(" overruns="); num(audio_overruns);
+            str(" sheds="); num(character_sheds);
+            str(" mackie="); num(uint32_t(macro_mackie_amount * 127.f));
+            str(" tube="); num(uint32_t(macro_tube_amount * 127.f));
+            str(" rat="); num(uint32_t(macro_rat_amount * 127.f));
+            str("\r\n");
+            static const char* const names[PROF_SECTIONS] =
+                {" pre=", " voice=", " bpf=", " char=", " fx=", " comp=", " limit="};
+            for(int k = 0; k < 2; ++k)
+            {
+                const ProfBucket& b = p.bucket[k];
+                if(!b.blocks) continue;
+                const uint32_t n = b.blocks * uint32_t(AUDIO_BLOCK_SIZE);
+                str(k ? "cpu shed" : "cpu on  ");
+                str(" blocks="); num(b.blocks);
+                str(" avg="); num(uint32_t(b.total / n));
+                str(" max="); num(b.max_block / uint32_t(AUDIO_BLOCK_SIZE));
+                for(int c = 0; c < PROF_SECTIONS; ++c){ str(names[c]); num(uint32_t(b.sum[c] / n)); }
+                str("\r\n");
+            }
+            hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));
+        }
+#endif
 #if defined(__arm__)
         if(KICK_USB_DIAGNOSTICS && diag_snapshot_ready)
         {
