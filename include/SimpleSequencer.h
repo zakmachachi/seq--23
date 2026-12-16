@@ -204,10 +204,10 @@ class SimpleSequencer {
     uint32_t bpfRandomFocusEndMs = 0;
     // Kick-specific live-performance params (per channel)
     uint8_t kickNoteSpread[NUM_CHANNELS];     // 0..5 semitones added to non-base kicks
-    // On Menu 1 a KICK channel's pots 2, 3 and 5 drive the Daisy's waveform,
-    // sweep curve and sweep time instead of scale, spread and gate, and its
-    // velocity is TUNE, a bipolar tail excursion with neutral 64.
-    uint8_t kickWave[NUM_CHANNELS];           // CC64: 0 sine, 64 saw, 127 square
+    // On Menu 1 a KICK channel's pots 3 and 5 drive the Daisy's sweep curve
+    // and sweep time instead of spread and gate, and its velocity is TUNE, a
+    // bipolar tail excursion with neutral 64. Pot 2 is unused on a kick.
+    uint8_t kickWave[NUM_CHANNELS];           // CC64, always 0 (sine): the HARM knob was removed
     bool kickMenu1ReverbSelected[NUM_CHANNELS]; // Menu 1 knob 4 selects Pump or Reverb
     uint8_t kickSweepTime[NUM_CHANNELS];      // CC78 via sweepTimeCC: 64 = 1.00x, 0.65x..1.55x
     uint8_t kickTailMod[NUM_CHANNELS];          // CC79: 0 off; 1..127 resettable .125..16 Hz LFO

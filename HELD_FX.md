@@ -33,7 +33,7 @@ pad; amber marks earlier keys still held.
 | 10 | ROLL | The sequencer plays extra kick hits that accelerate 1/4 → 1/8 → 1/16 → 1/32 across one bar, on the 24 PPQN kick grid (1/32 = 3 ticks), starting on the next beat after the press and repeating per bar until release. Transport stopped: no roll. |
 | 11 | KICK LEVEL DOWN | Ramps the kick to a quiet level over about two seconds; release restores it over about half a second. Press and release take effect at the next kick. |
 | 12 | DUB ECHO | cuts new kicks to PUNCH END like pad 4 and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
-| 13 | BPF LFO | one full-gain resonant BPF band (+24 dB, Q 5) sweeps 120 Hz → 3.2 kHz → 120 Hz on a log axis, one triangle cycle per bar, locked to MIDI clock. Starts at the low end on the first kick or quarter after the press (at once, free-running at the last tempo, when stopped). Takes over the Menu 2 BPF while held and restores it on release. Replaces the v1.5.0 ground scream (same CC70). |
+| 13 | BPF LFO | one full-gain resonant BPF band (+24 dB, Q 3.75) sweeps 120 Hz → 3.2 kHz → 120 Hz on a log axis, one triangle cycle per bar, locked to MIDI clock. Starts at the low end on the first kick or quarter after the press (at once, free-running at the last tempo, when stopped). Takes over the Menu 2 BPF while held and restores it on release. Replaces the v1.5.0 ground scream (same CC70). |
 | 14–16 | PREVIOUS / AUDITION / KEEP | KICK channel only. 14 returns to the previous kick, holding 15 plays the cue, 16 keeps the cue. |
 
 FUNCTION + steps 1–3 bypass these pads and stay the knob-loop record

@@ -245,10 +245,9 @@ int main(int argc, char** argv)
     // spectrum falls far faster than a 5 kHz sine sitting on the knee).
     struct Bound { const char* probe; const char* setup; double db; const char* why; };
     static const Bound bounds[] = {
-        {"ext 5.3k", "rat 127", -56, "RAT full drive, 4x + ADAA (before -28)"},
-        {"ext 5.3k", "rat 64", -72, "RAT half drive (before -38)"},
-        {"ext 1.9k", "rat 127", -70, "RAT full drive (before -36)"},
-        {"kick46 square", "rat 127", -76, "RAT full drive on a square kick (before -46)"},
+        // The RAT has no exception: with its gain range at 20x on the kick
+        // (it was 80x) every RAT row meets the default, the worst being
+        // -82.3 with three EQ bands on a 5.3 kHz tone (80x: -56 to -76).
         // Tube. Its return used to be a quiet layer (gain 0.20) on top of
         // the full clean kick; it is now mixed like the other two models,
         // 0.625 of it against half the clean kick: 16 dB more return per
@@ -256,9 +255,12 @@ int main(int argc, char** argv)
         // f0 (kick46 square: -83.5 -> -67.7) and are unchanged against the
         // Tube's own output. With three EQ bands stacked on a steady tone
         // the stage is driven 30 dB harder still, and the reference no
-        // longer contains the EQ'd tone.
+        // longer contains the EQ'd tone. The EQ bells are Q 3.75 (they were
+        // Q 5): 5.3 kHz sits on their upper skirt, which now passes 1.2 dB
+        // more of the tone into the model (Tube -48.0 -> -44.8, Mackie
+        // -77.0 -> -70.7 on that row). The model is unchanged.
         {"ext 5.3k", "tube 127", -55, "Tube full drive, return level with the other models (was -71 as a quiet layer; before 4x + ADAA -63)"},
-        {"ext 5.3k", "bpf max + tube 127", -47, "3 BPF bands on the tone into Tube"},
+        {"ext 5.3k", "bpf max + tube 127", -44, "3 BPF bands on the tone into Tube"},
         {"ext 1.9k", "bpf max + tube 127", -53, "3 BPF bands on the tone into Tube"},
         {"kick46 square", "tube 127", -66, "Tube full drive on a square kick (was -83.5 as a quiet layer)"},
         {"bass41 sine", "bpf max + tube 127", -75, "3 BPF bands on a sustained note into Tube"},
@@ -268,7 +270,7 @@ int main(int argc, char** argv)
         // products read -51.8 against it. A 1.9 kHz sine with three bands
         // stacked on it is not a kick: the kick rows stay below -85.
         {"ext 1.9k", "bpf max + mackie 127", -51, "3 BPF bands on the tone into Mackie (before -26)"},
-        {"ext 5.3k", "bpf max + mackie 127", -75, "3 BPF bands on the tone into Mackie (before -61)"},
+        {"ext 5.3k", "bpf max + mackie 127", -69, "3 BPF bands on the tone into Mackie (before -61)"},
     };
     for(const Row& row : rows)
     {
@@ -276,8 +278,8 @@ int main(int argc, char** argv)
         // The dub echo is a regenerative loop (feedback 1.04) that rings at its
         // own delay frequencies by design; it is not a nonlinearity product.
         if(row.name.find("dub echo") != std::string::npos) continue;
-        // A bound applies to its setting wherever it appears ("rat 127" also
-        // covers "rat 127 line -15dB" and "bpf max + rat 127").
+        // A bound applies to its setting wherever it appears ("tube 127"
+        // also covers a "tube 127 line -15dB" row).
         const std::string setup = row.name.substr(row.name.find(" | ") + 3);
         double bound = -80; const char* why = "default";
         for(const Bound& b : bounds)

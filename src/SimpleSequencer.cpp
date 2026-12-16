@@ -1998,12 +1998,9 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
         break;
       }
       case 1: { // Pot 2: Scale selection — store only (next regenerate applies it)
-        if (isKickChannel(ch)){
-          // Kick channel: HARMONICS (CC64), phase-locked VCO waveshaping.
-          kickWave[ch] = (uint8_t)constrain((int)kickWave[ch] + ticks * 2, 0, 127);
-          Serial.print("KICK HARM="); Serial.println(kickWave[ch]);
-          break;
-        }
+        // Kick channel: knob 2 is unused. It was HARM (CC64, sine -> saw ->
+        // square); the kick is now always the sine and CC64 is held at 0.
+        if (isKickChannel(ch)) break;
         int mode = (int)euclidScaleMode[ch];
         if (mode <= 0) mode = 1;
         mode += ticks;
@@ -2510,12 +2507,11 @@ void SimpleSequencer::loadState() {
                                : microtiming::UI_CENTRE);
     }
     if (hasKickSweepState) {
-      bool v15 = data.magicNumber != SAVE_MAGIC_V14;
       bool v18 = (isV25 || data.magicNumber == SAVE_MAGIC_V24 || data.magicNumber == SAVE_MAGIC_V23 || data.magicNumber == SAVE_MAGIC_V22 || data.magicNumber == SAVE_MAGIC_V21 || data.magicNumber == SAVE_MAGIC_V20 || data.magicNumber == SAVE_MAGIC_V19 || data.magicNumber == SAVE_MAGIC_V18);
       for (uint8_t c = 0; c < NUM_CHANNELS; c++){
         kickSweepTime[c] = data.savedKickSweepTime[c] <= 127 ? data.savedKickSweepTime[c] : 64;
         kickTailMod[c]     = (v18 && data.savedKickTailMod[c] <= 127) ? data.savedKickTailMod[c] : 0;
-        kickWave[c]      = (v15 && data.savedKickWave[c] <= 127)    ? data.savedKickWave[c]    : 0;
+        kickWave[c]      = 0; // HARM was removed: a saved value is ignored
       }
     }
     microTimeUi[TG_ACID]=isV26&&data.savedAcidTime<=127?data.savedAcidTime:microtiming::UI_CENTRE;
@@ -5616,7 +5612,7 @@ void SimpleSequencer::drawNotesView(){
 
   // ── 2x3 PARAM GRID (columns line up with the 6 pots) ────────────
   // Row 1 = pots 1-3 (KEY / SCALE / SPREAD), Row 2 = pots 4-6 (SLIDE / GATE / VEL).
-  // Kick keeps KEY/HARM and uses SPREAD / PUMP / TMOD / TUNE.
+  // Kick keeps KEY, leaves knob 2 empty and uses SPREAD / PUMP / TMOD / TUNE.
   const int colX[3] = {2, 45, 88};
   const int lblY1 = 21, valY1 = 31; // row 1
   const int lblY2 = 44, valY2 = 54; // row 2 (54..60 fits under 64)
@@ -5625,14 +5621,13 @@ void SimpleSequencer::drawNotesView(){
   // Row 1 labels
   display.setCursor(colX[0], lblY1); display.print("KEY");
   bool kick = isKickChannel(ch);
-  display.setCursor(colX[1], lblY1); display.print(kick ? "HARM" : "SCALE");
+  if (!kick){ display.setCursor(colX[1], lblY1); display.print("SCALE"); }
   display.setCursor(colX[2], lblY1); display.print("SPRD");
   // Row 1 values
   display.setCursor(colX[0], valY1);
   display.print(noteNames[p % 12]); display.print((int)(p / 12) - 1);
   display.setCursor(colX[1], valY1);
-  if (kick) drawWaveIcon(display, colX[1], valY1 - 1, 24, 9, kickWave[ch], SH110X_WHITE);
-  else display.print(scaleNames[sm]);
+  if (!kick) display.print(scaleNames[sm]);
   display.setCursor(colX[2], valY1);
   display.print(octaveSpread[ch]);
 

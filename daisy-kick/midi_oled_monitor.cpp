@@ -4411,7 +4411,7 @@ struct AddedDjHighpass
    MACRO 4 — THREE RESONANT BPF LAYERS IN THE KICK PATH
    ============================================================
 
-   Up to three cascaded resonant band boosts (Q 5, up to +24 dB each at
+   Up to three cascaded resonant band boosts (Q 3.75, up to +24 dB each at
    full CC56 gain) sit in the kick's own path, before the dry/character
    split: they are audible with Mackie/Tube/RAT at zero and still feed the
    character models. Each layer is a TPT state-variable bell, x + m1*band,
@@ -4467,7 +4467,7 @@ struct MacroBpfBank
     // Pad 13 LFO: >0 forces layer 1 to this fraction of full gain.
     float lfo_gain = 0.f;
     static constexpr float BPF_MAX_GAIN_DB = 24.f;
-    static constexpr float BPF_Q = 5.f;
+    static constexpr float BPF_Q = 3.75f;
     float GainTarget(int i) const
     {
         if(i>=macro_bpf_layer_count_latched) return 0.f;
@@ -5320,6 +5320,14 @@ struct MacroCharacterProcessor
     // Mackie or Tube: a buzz that read as digital clipping.
     static constexpr float RAT_TONE_A = 0.08757f;
     static constexpr float RAT_RETURN_GAIN = 0.80f;
+    // The op-amp's gain at full amount, on the kick only (the shared model
+    // goes to 80x). The kick reaches the diodes at 0.5-0.7 against a knee
+    // of 0.58, several times hotter than a guitar into the pedal, so 80x
+    // was a square wave from a quarter turn up with near-vertical edges at
+    // every zero crossing (2.0/ms against the Mackie's 1.0/ms): no samples
+    // clipped, but it is the waveform of digital clipping. At 20x the edges
+    // slope (1.25/ms) and the knob moves from rounded to square.
+    static constexpr float RAT_MAX_GAIN = 20.0f;
     float rat_tone_1 = 0.0f, rat_tone_2 = 0.0f;
     void PrepareRat()
     {
@@ -5425,7 +5433,8 @@ struct MacroCharacterProcessor
             // substeps had no decimation filter: a 1.9 kHz tone at full
             // amount aliased at -36 dB. Round trip 24 + pad 24 = the dry 48.
             rat_idle=false;
-            const float drive=RatDistortion::Drive(rat_amount_smoothed);
+            const float drive=1.0f+(RAT_MAX_GAIN-1.0f)*
+                rat_amount_smoothed*rat_amount_smoothed;
             rat_oversampling.Push(input);
             float decimated=0.f;
             for(int phase=0;phase<4;++phase){

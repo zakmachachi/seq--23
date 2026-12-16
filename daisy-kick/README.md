@@ -60,9 +60,9 @@ amplitude fall after that; CC126 is a tempo-relative 16-beat decay and CC127
 holds indefinitely. Lowering DECAY releases smoothly from the current envelope.
 TUNE/velocity
 sets a deterministic ±12-semitone tail movement; TMOD sets its reset-per-hit
-triangle rate. HARM leaves the existing sine/body untouched at zero and adds
-phase-locked 2nd, 3rd and 5th partials toward a harder, parabolic drum-machine
-character. The partials fade smoothly before Nyquist; no detuned voices are used.
+triangle rate. HARM (CC64, sine -> saw -> square) is no longer on the
+sequencer: its Menu 1 knob 2 is unused on a kick and CC64 is held at 0, so the
+oscillator is always the sine. The Seed still accepts CC64.
 On retrigger, the old tail fades over 2 ms before the new transient rises.
 
 EXT IN1 is disabled in software at the input multiply, so a floating or
