@@ -1172,7 +1172,8 @@ static constexpr float KICK_MIN_AUDIO_ENV = 0.00001f;
 static constexpr float KICK_DECAY_COEFF_SMOOTH = 0.0025f;
 static constexpr float RAW_909_SOURCE_SMOOTH_A = 0.004158f; // 5 ms source switch
 static constexpr float RAW_909_BODY_HOLD_MS = 100.0f;
-static constexpr float RAW_909_SWEEP_TAU_SCALE = 0.36f;
+// TMOD's pitch LFO starts here, never inside the sweep/impact section.
+static constexpr uint32_t RAW_909_TMOD_START_SAMPLES = 4800; // 100 ms
 static constexpr float RAW_909_ATTACK_HARMONIC_COEFF = 0.9965338f; // 6 ms
 static constexpr uint32_t RAW_909_RETRIGGER_SAMPLES = 240; // 5 ms two-voice handoff
 static constexpr uint32_t RAW_909_TAIL_RELEASE_SAMPLES = 96; // 2 ms, old tail clears ahead of impact
@@ -1214,13 +1215,69 @@ static inline uint32_t MsToSamples(float ms)
 {
     return static_cast<uint32_t>(fmaxf(ms, 0.0f) * .001f * SAMPLE_RATE);
 }
-static inline float HarmonicPartialFade(float frequency, float multiple)
+/*
+ * Band-limited step for WAVE's saw and square edges. The integral of a
+ * Kaiser-windowed sinc (cutoff 0.40 fs, beta 9, 8 samples each side) minus
+ * the ideal step: added around each edge it removes the aliasing of the
+ * trivial waveform (measured below -69 dB for a steady 55..117 Hz tone, and
+ * the sweep can start four octaves up). The voice delays its output by
+ * KICK_VOICE_LATENCY_SAMPLES so both sides of an edge can be corrected.
+ * Filled by a constructor at start-up, so the table lives in .bss, not FLASH.
+ */
+static constexpr int KICK_BLEP_HALF = 8;
+static constexpr int KICK_BLEP_LINE = 2 * KICK_BLEP_HALF; // power of two
+static constexpr int KICK_BLEP_OVERSAMPLE = 64;
+static constexpr uint32_t KICK_VOICE_LATENCY_SAMPLES = KICK_BLEP_HALF - 1;
+struct KickBlepTable
 {
-    // Fade each phase-locked partial out smoothly before Nyquist. This avoids
-    // the bright, aliased edge of a discontinuous saw at high kick pitches.
-    const float cycles_per_sample = frequency * multiple / SAMPLE_RATE;
-    return SmoothstepAdded((0.48f - cycles_per_sample) / 0.06f);
-}
+    float integral[2 * KICK_BLEP_HALF * KICK_BLEP_OVERSAMPLE + 2];
+    KickBlepTable()
+    {
+        const int n = 2 * KICK_BLEP_HALF * KICK_BLEP_OVERSAMPLE;
+        constexpr int sub = 4;
+        const double cutoff = 0.40, beta = 9.0;
+        auto bessel0 = [](double x) {
+            double sum = 1.0, term = 1.0;
+            for(int k = 1; k < 32; ++k)
+            {
+                term *= (x / (2.0 * k)) * (x / (2.0 * k));
+                sum += term;
+            }
+            return sum;
+        };
+        auto kernel = [&](double x) {
+            const double r = x / KICK_BLEP_HALF;
+            const double window = bessel0(beta * sqrt(fmax(0.0, 1.0 - r * r))) / bessel0(beta);
+            const double sinc = fabs(x) < 1e-12 ? 2.0 * cutoff
+                : sinf(static_cast<float>(2.0 * 3.141592653589793 * cutoff * x)) /
+                      (3.141592653589793 * x); // sinf: no double libm in FLASH
+            return sinc * window;
+        };
+        double acc = 0.0;
+        integral[0] = 0.0f;
+        for(int i = 0; i < n; ++i)
+        {
+            for(int s = 0; s < sub; ++s)
+                acc += kernel(-KICK_BLEP_HALF +
+                              (i + (s + 0.5) / sub) / KICK_BLEP_OVERSAMPLE);
+            integral[i + 1] = static_cast<float>(acc);
+        }
+        for(int i = 1; i <= n; ++i) integral[i] = static_cast<float>(integral[i] / acc);
+        integral[n] = integral[n + 1] = 1.0f;
+    }
+    // Residual of a unit upward step, x samples after the edge (|x| < 8).
+    float Residual(float x) const
+    {
+        const float u = (x + KICK_BLEP_HALF) * KICK_BLEP_OVERSAMPLE;
+        if(u <= 0.0f) return 0.0f;
+        int i = static_cast<int>(u);
+        if(i >= 2 * KICK_BLEP_HALF * KICK_BLEP_OVERSAMPLE) return 0.0f;
+        const float frac = u - static_cast<float>(i);
+        const float c = integral[i] + (integral[i + 1] - integral[i]) * frac;
+        return x >= 0.0f ? c - 1.0f : c;
+    }
+};
+static KickBlepTable kick_blep_table;
 
 struct KickVoiceOut
 {
@@ -1239,23 +1296,38 @@ struct KickVoice
     uint16_t decay_bpm = 0;
     uint32_t age = 0;
     float phase = 0.5f; // deterministic negative-going zero crossing
+    // The accumulator itself is double: a float one rounds each step by up
+    // to 3e-8 cycles, a ~2e-5 (0.03 cent) pitch jitter that moves with the
+    // phase and the sweep. `phase` is its float copy for the waveform.
+    double phase_exact = 0.5;
     float base_hz = KICK_FIXED_FREQUENCY_HZ;
     float instantaneous_hz = KICK_FIXED_FREQUENCY_HZ;
-    float sweep_start_ratio = 1.0f, sweep_peak_ratio = 1.0f;
+    float sweep_peak_ratio = 1.0f, sweep_depth = 0.0f;
     float punch_aggression = 0.0f;
     float sweep_decay_coeff = 1.0f, sweep_tail = 1.0f;
+    float sweep_step_scale = 1.0f; // tau * (1 - coeff): exact per-sample integral
     float attack_harmonic_env = 1.0f;
-    float harmonics_amount = 0.0f;
-    float character_mix = 1.0f, character_mix_target = 1.0f;
+    float character = 1.0f;   // per-hit SHAPE character, latched at the trigger
+    float wave_amount = 0.0f; // WAVE 0..1, latched at the trigger
+    float cycles = 0.0f;      // oscillator cycles since the trigger
     float sustain_hz = KICK_FIXED_FREQUENCY_HZ;
     float tail_pitch_semitones = 0.0f, tail_lfo_phase = 0.0f;
     float tail_lfo_increment = 0.0f;
     uint32_t tail_glide_samples = 1;
-    uint32_t sweep_rise_samples = 1;
     uint32_t body_hold_samples = 1;
     float body_env = 0.0f, decay_coeff = 1.0f, decay_coeff_target = 1.0f;
     float last_output = 0.0f;
     uint32_t onset_samples = RAW_909_RETRIGGER_SAMPLES; // legacy bridge compatibility
+    // Output delay line: band-limited saw/square edges are corrected on both
+    // sides, so the voice sounds KICK_VOICE_LATENCY_SAMPLES after its trigger.
+    float blep_line[KICK_BLEP_LINE] = {};
+    uint8_t blep_pos = 0;
+
+    void ClearOutputLine()
+    {
+        for(float& x : blep_line) x = 0.0f;
+        blep_pos = 0;
+    }
 
     void Reset() { *this = KickVoice(); }
     void SetDecay(float seconds, bool infinite=false)
@@ -1269,59 +1341,76 @@ struct KickVoice
     {
         const bool was_active = active;
         const float old_phase = phase;
+        const double old_phase_exact = phase_exact;
         const float old_hz = instantaneous_hz;
         const float old_env = body_env;
-        const float old_character = character_mix;
+        const float old_wave = wave_amount;
         punch_end_seconds = KickPunchEndSeconds();
         punch_hold_samples = MsToSamples(punch_end_seconds * 1000.0f * KICK_PUNCH_HOLD_FRACTION);
         decay_control = 255;
         decay_bpm = 0;
-        const float character = SmoothstepAdded(Clamp01Added(kick_shape) * 5.0f);
+        const float shape_character = SmoothstepAdded(Clamp01Added(kick_shape) * 5.0f);
         active = true;
         age = 0;
         base_hz = ClampAdded(frequency, KICK_CHROMATIC_MIN_HZ, KICK_CHROMATIC_MAX_HZ);
-        character_mix_target = character;
+        character = shape_character;
         punch_aggression = sqrtf(Clamp01Added(kick_shape));
         if(kick_shape <= 0.000001f)
         {
             // Shape zero is legato bass: carry oscillator phase, glide note
             // changes, and preserve the decay state. Only DECAY=127 holds the
             // level while MIDI gate is on; matching note-off releases smoothly.
+            // The bass is a plain sine: a WAVE layer carried over from a kick
+            // still sounding fades out in Process() instead of stepping.
             sustained = true;
             phase = was_active ? old_phase : 0.5f;
+            phase_exact = was_active ? old_phase_exact : 0.5;
             sustain_hz = was_active ? old_hz : base_hz;
             instantaneous_hz = sustain_hz;
-            character_mix = was_active ? old_character : 0.0f;
+            wave_amount = was_active ? old_wave : 0.0f;
+            if(!was_active) ClearOutputLine();
             body_env = was_active ? old_env : 1.0f;
             infinite_sustain = punch_end_seconds <= 0.0f && macro_decay_target >= 0.99999f;
             decay_coeff_target = decay_coeff = infinite_sustain ? 1.0f : BodyDecayCoefficient(ClampAdded(decay_seconds,.0212f,16.0f));
-            sweep_start_ratio = sweep_peak_ratio = sweep_tail = 1.0f;
+            sweep_peak_ratio = sweep_tail = 1.0f;
+            sweep_depth = 0.0f;
             tail_pitch_semitones = 0.0f;
             tail_lfo_increment = 0.0f;
             tail_glide_samples = 1;
             attack_harmonic_env = 0.0f;
-            harmonics_amount = 0.0f;
             return;
         }
+        // Every hit starts from the same state: phase at the negative-going
+        // zero crossing, an empty output line, and the pitch, WAVE and punch
+        // layers set from this trigger's controls only. Nothing slews in from
+        // the previous hit.
         sustained = false;
         phase = 0.5f;
+        phase_exact = 0.5;
+        cycles = 0.0f;
+        ClearOutputLine();
         sweep_peak_ratio = ShapeStartRatio(kick_shape);
-        sweep_start_ratio = 1.0f + 0.28f * (sweep_peak_ratio - 1.0f);
+        sweep_depth = sweep_peak_ratio - 1.0f;
 
-        /* A tune-50 reference begins near 100 Hz, peaks around 214 Hz in
-         * ~5 ms, then falls exponentially to its ~50 Hz body. At the centre
-         * SWEEP position, the measured decay constant is about 11 ms. */
+        /* 909 pitch drop: one exponential from the trigger sample, linear in
+         * frequency, settling on the note (no rise first):
+         *     f(t) = note * (1 + (R - 1) * exp(-t / tau))
+         * R from SHAPE, tau = 0.40 * SWEEP time (kickdaisy::sweepTauMs):
+         * 1.6 ms at SWEEP 0, 23.2 ms at the centre (58 ms), 48 ms at max. */
         float sweep_ms = KickSweepTimeMs(sweep_time_control);
-        float tau_ms = fmaxf(0.5f, sweep_ms * RAW_909_SWEEP_TAU_SCALE);
-        sweep_decay_coeff = expf(-1.0f / (tau_ms * .001f * SAMPLE_RATE));
+        float tau_ms = kickdaisy::sweepTauMs(sweep_ms);
+        const float tau_samples = tau_ms * .001f * SAMPLE_RATE;
+        sweep_decay_coeff = expf(-1.0f / tau_samples);
+        // Each sample advances the phase by the exact integral of f(t) over
+        // that sample, so the waveform's pitch is the curve above with no
+        // half-sample lag, however fast the drop.
+        sweep_step_scale = tau_samples * (1.0f - sweep_decay_coeff);
         sweep_tail = 1.0f;
-        attack_harmonic_env = character;
-        harmonics_amount = Clamp01Added(wave) * character;
-        tail_pitch_semitones = TailPitchSemitones(tune) * character;
+        attack_harmonic_env = shape_character;
+        wave_amount = Clamp01Added(wave);
+        tail_pitch_semitones = TailPitchSemitones(tune) * shape_character;
         tail_lfo_phase = 0.0f;
         tail_lfo_increment = TailModHz(tmod) / SAMPLE_RATE;
-        sweep_rise_samples = MsToSamples(fmaxf(0.5f, sweep_ms * 0.15f));
-        if(sweep_rise_samples < 1) sweep_rise_samples = 1;
         body_hold_samples = MsToSamples(RAW_909_BODY_HOLD_MS);
         tail_glide_samples = MsToSamples(fmaxf(80.0f, sweep_ms));
         if(tail_glide_samples < 1) tail_glide_samples = 1;
@@ -1329,6 +1418,22 @@ struct KickVoice
         body_env = 1.0f;
         SetDecay(decay_seconds);
         decay_coeff = decay_coeff_target;
+    }
+    // WAVE layer gain against cycles since the trigger: zero through the
+    // first half cycle (to the first upward zero crossing), full one cycle on.
+    static float WaveEntry(float c)
+    {
+        return c <= 0.5f ? 0.0f : c >= 1.5f ? 1.0f : SmoothstepAdded(c - 0.5f);
+    }
+    // A step of `height` between this sample and the next, `fraction` of the
+    // way there: correct the 16 line samples around it with the BLEP residual.
+    void AddEdge(float height, float fraction)
+    {
+        constexpr int line_mask = KICK_BLEP_LINE - 1;
+        const float first = -static_cast<float>(KICK_VOICE_LATENCY_SAMPLES) - fraction;
+        for(int j = 0; j < KICK_BLEP_LINE; ++j)
+            blep_line[(blep_pos + j) & line_mask] +=
+                height * kick_blep_table.Residual(first + static_cast<float>(j));
     }
     void Process(KickVoiceOut& o)
     {
@@ -1344,25 +1449,19 @@ struct KickVoice
             SetDecay(seconds,normalized>=.99999f);
         }
         decay_coeff += (decay_coeff_target-decay_coeff) * KICK_DECAY_COEFF_SMOOTH;
-        character_mix += (character_mix_target-character_mix) * 0.00104112f;
+        if(sustained && wave_amount > 0.0f)
+        {
+            // Legato bass is a sine; a carried-over WAVE layer fades out in ~20 ms.
+            wave_amount -= wave_amount * 0.00104112f;
+            if(wave_amount < 0.000001f) wave_amount = 0.0f;
+        }
 
-        float ratio;
+        // Pitch: the latched exponential from the trigger sample (see Trigger).
+        const float ratio = sustained ? 1.0f : 1.0f + sweep_depth * sweep_tail;
         if(sustained)
-        {
             sustain_hz += (base_hz-sustain_hz) * 0.000694203f; // ~30 ms note glide
-            ratio = 1.0f;
-        }
-        else if(age < sweep_rise_samples)
-        {
-            float rise = SmoothstepAdded(float(age) / float(sweep_rise_samples));
-            ratio = sweep_start_ratio + (sweep_peak_ratio - sweep_start_ratio) * rise;
-        }
-        else
-        {
-            ratio = 1.0f + (sweep_peak_ratio - 1.0f) * sweep_tail;
-        }
         float tail_pitch = 0.0f;
-        if(!sustained && age > body_hold_samples)
+        if(!sustained && age >= RAW_909_TMOD_START_SAMPLES)
         {
             if(tail_lfo_increment > 0.0f)
             {
@@ -1374,47 +1473,32 @@ struct KickVoice
                 tail_lfo_phase -= floorf(tail_lfo_phase);
             }
         }
+        const float tail_ratio = TailPitchRatio(tail_pitch);
         float frequency = sustained
             ? sustain_hz
-            : base_hz * ratio * TailPitchRatio(tail_pitch);
+            : base_hz * ratio * tail_ratio;
         instantaneous_hz = frequency;
+        if(!sustained && sweep_tail > 0.0f)
+            frequency = base_hz * (1.0f + sweep_depth * sweep_tail * sweep_step_scale) * tail_ratio;
 
-        /* The reference's strike is a short, phase-locked 3rd/5th/7th
-         * harmonic shoulder; its settled body retains only small 2nd/3rd
-         * partials. This is one oscillator waveform, not a distortion lane. */
-        const float fundamental = sinf(phase * TWO_PI);
-        const float h = harmonics_amount * character_mix;
-        float waveform;
-        if(attack_harmonic_env < 0.0001f && h < 0.0001f)
+        /* One phase accumulator drives everything below. sin(2..7 theta) come
+         * from one sine/cosine pair: sin((m+1)t) = 2cos(t)sin(mt) - sin((m-1)t). */
+        const float theta = phase * TWO_PI;
+        const float s1 = sinf(theta), c2 = 2.0f * cosf(theta);
+        const float s2 = c2 * s1;
+        const float s3 = c2 * s2 - s1;
+        float waveform = s1;
+        /* Punch: the reference's strike is a short, phase-locked 3rd/5th/7th
+         * harmonic shoulder (6 ms), scaled by SHAPE's character. It decays
+         * from the same value on every hit. */
+        if(attack_harmonic_env >= 0.0001f)
         {
-            // The transient partials are inaudible now. Keep the settled 2nd
-            // and 3rd body partials but skip the strike-only 5th/7th partials
-            // and their normalization for the remainder of long decays.
-            waveform = fundamental + character_mix * (
-                  0.037f * sinf(phase * TWO_PI * 2.0f)
-                - 0.05f * sinf(phase * TWO_PI * 3.0f));
-        }
-        else
-        {
-        const float body_wave = fundamental + character_mix * (
-              0.037f * sinf(phase * TWO_PI * 2.0f)
-            + (-0.05f - 0.25f * attack_harmonic_env) * sinf(phase * TWO_PI * 3.0f)
-            + 0.22f * attack_harmonic_env * sinf(phase * TWO_PI * 5.0f)
-            - 0.05f * attack_harmonic_env * sinf(phase * TWO_PI * 7.0f));
-        // HARMONICS reshapes this one oscillator. At zero this is bit-exactly
-        // the existing body waveform; higher settings add phase-locked 2nd,
-        // 3rd and 5th partials, progressing from round body to a harder,
-        // parabolic kick character. There are no detuned voices to beat.
-        const float h2 = 0.62f * h * HarmonicPartialFade(frequency, 2.0f);
-        const float h3 = 0.26f * h * h * HarmonicPartialFade(frequency, 3.0f);
-        const float h5 = 0.12f * h * h * h * HarmonicPartialFade(frequency, 5.0f);
-        const float enriched = body_wave
-            + h2 * sinf(phase * TWO_PI * 2.0f)
-            - h3 * sinf(phase * TWO_PI * 3.0f)
-            + h5 * sinf(phase * TWO_PI * 5.0f);
-        const float added_energy = 0.125f * h2 * h2
-            + 0.5f * h3 * h3 + 0.5f * h5 * h5;
-        waveform = enriched / sqrtf(1.0f + added_energy);
+            const float s4 = c2 * s3 - s2;
+            const float s5 = c2 * s4 - s3;
+            const float s6 = c2 * s5 - s4;
+            const float s7 = c2 * s6 - s5;
+            waveform += character * attack_harmonic_env *
+                (-0.30f * s3 + 0.22f * s5 - 0.05f * s7);
         }
         attack_harmonic_env *= RAW_909_ATTACK_HARMONIC_COEFF;
         if(!sustained && age>=MsToSamples(20.f) && age<=MsToSamples(100.f)){
@@ -1425,23 +1509,60 @@ struct KickVoice
             // At a 30..80 Hz body pitch these land across roughly 60..240 Hz,
             // while the fundamental/sub level stays unchanged.
             const float drive=punch_aggression*bump;
-            waveform+=drive*(.24f*sinf(phase*TWO_PI*2.f)
-                             -.13f*sinf(phase*TWO_PI*3.f));
+            waveform+=drive*(.24f*s2-.13f*s3);
         }
-        float sample = waveform * body_env * KICK_BODY_INTERNAL_LEVEL;
+        /* WAVE: the same oscillator morphs sine -> saw -> square. The layer
+         * is (shape - sine): it holds no fundamental, so the sub is identical
+         * at every WAVE setting. The strike's first half cycle (the drop's
+         * deepest trough) is always the plain sine and shoulder, so WAVE can
+         * never blunt the transient; the layer then enters at the first
+         * upward zero crossing and fades in over one cycle, so it never
+         * starts on a step. Its edges are band-limited with kick_blep_table. */
+        const float increment = frequency / SAMPLE_RATE;
+        const float level = body_env * KICK_BODY_INTERNAL_LEVEL;
+        float edge_wrap = 0.0f, edge_half = 0.0f;
+        if(wave_amount > 0.0f)
+        {
+            const kickdaisy::WaveMix mix = kickdaisy::waveMix(wave_amount);
+            const float gain = sustained ? 1.0f : WaveEntry(cycles);
+            if(gain > 0.0f)
+                waveform += gain * (
+                    mix.saw * (kickdaisy::sawNaive(phase) - s1) +
+                    mix.square * (kickdaisy::squareNaive(phase) - s1));
+            // Step heights of the layer at the edge itself (its gain there).
+            const float wrap_gain = sustained ? 1.0f : WaveEntry(cycles + (1.0f - phase));
+            const float half_gain = sustained ? 1.0f : WaveEntry(cycles + (0.5f - phase));
+            edge_wrap = level * wrap_gain * (mix.saw * PI + mix.square * (0.5f * PI));
+            edge_half = -level * half_gain * mix.square * (0.5f * PI);
+        }
+        float sample = waveform * level;
 
-        o.punch = sample;
+        // Output line: slot (blep_pos + j) holds sample (age - LATENCY + j).
+        constexpr int line_mask = KICK_BLEP_LINE - 1;
+        blep_line[(blep_pos + KICK_VOICE_LATENCY_SAMPLES) & line_mask] += sample;
+        const double next_phase = phase_exact + static_cast<double>(increment);
+        if(edge_wrap != 0.0f && next_phase >= 1.0)
+            AddEdge(edge_wrap, static_cast<float>((1.0 - phase_exact) / increment));
+        if(edge_half != 0.0f && phase_exact < 0.5 && next_phase >= 0.5)
+            AddEdge(edge_half, static_cast<float>((0.5 - phase_exact) / increment));
+        const float output = blep_line[blep_pos];
+        blep_line[blep_pos] = 0.0f;
+        blep_pos = static_cast<uint8_t>((blep_pos + 1) & line_mask);
+
+        o.punch = output;
         o.gate = 1.0f;
-        phase += frequency / SAMPLE_RATE;
-        phase -= floorf(phase);
-        if(age >= sweep_rise_samples) sweep_tail *= sweep_decay_coeff;
+        phase_exact = next_phase >= 1.0 ? next_phase - 1.0 : next_phase;
+        phase = static_cast<float>(phase_exact);
+        if(cycles < 2.0f) cycles += increment;
+        sweep_tail *= sweep_decay_coeff;
+        if(sweep_tail < 1e-9f) sweep_tail = 0.0f; // settled; no denormals
         if(!infinite_sustain &&
            age >= (punch_end_seconds > 0.0f ? punch_hold_samples : body_hold_samples))
         {
             body_env *= decay_coeff;
         }
         ++age;
-        last_output = sample;
+        last_output = output;
         if(body_env < KICK_MIN_AUDIO_ENV)
         {
             active = false;
@@ -1454,6 +1575,9 @@ struct KickVoice
 static KickVoice kick_voice;
 static KickVoice kick_voice_previous;
 static uint32_t kick_voice_handoff_age = RAW_909_RETRIGGER_SAMPLES;
+// Level the amp envelope was letting the outgoing hit through at, captured at
+// each trigger (1 = gate open). See AmpEnvVoiceOpenGain().
+static float kick_voice_previous_level = 0.0f;
 static KickVoice kick_overlay_voice;
 static KickVoice kick_overlay_previous;
 static uint32_t kick_overlay_handoff_age = RAW_909_RETRIGGER_SAMPLES;
@@ -7645,6 +7769,25 @@ static void ServiceMidi()
    AUDIO CALLBACK
    ============================================================ */
 
+/*
+ * Amp-envelope opening for a generated hit. The new voice reaches the
+ * envelope only after the 48-sample dry/character alignment plus
+ * KICK_VOICE_LATENCY_SAMPLES of voice latency. Until then the envelope holds
+ * the gain it had at the trigger, so whatever it was gating stays gated; it
+ * then opens to 1 inside the latency window, where the dry path carries only
+ * the outgoing hit, which the callback pre-scales by start/gain to stay
+ * continuous. The new hit's onset is therefore the voice's own and identical
+ * on every hit. `age` is in samples since the trigger.
+ */
+static float AmpEnvVoiceOpenGain(uint32_t age, float start, uint32_t alignment)
+{
+    if(age < alignment) return start;
+    const uint32_t into = age - alignment + 1u;
+    if(into >= KICK_VOICE_LATENCY_SAMPLES) return 1.0f;
+    return start + (1.0f - start) *
+        SmoothstepAdded(float(into) / float(KICK_VOICE_LATENCY_SAMPLES));
+}
+
 static void AudioCallback(
     AudioHandle::InputBuffer in,
     AudioHandle::OutputBuffer out,
@@ -7667,6 +7810,7 @@ static void AudioCallback(
     static bool amp_hold_open_for_hit = false;
     static float amp_env_gain = 0.0f;
     static float amp_env_trigger_start_gain = 0.0f;
+    static bool amp_env_voice_attack = false;
     static float tail_start_smooth = 64.0f / 127.0f;
     static float tail_enable_smooth = 0.0f;
     static float tail_pump_smooth = 1.0f;
@@ -7803,6 +7947,12 @@ static void AudioCallback(
             macro_whole_kick_reverse.Trigger();
             kick_reverb.Trigger();
             amp_env_trigger_start_gain = amp_env_gain;
+            // A generated hit sets its own onset; the envelope only opens
+            // behind it (AmpEnvVoiceOpenGain). An external source keeps the
+            // 1 ms ramp from the current gain.
+            amp_env_voice_attack = !external_kick_mode_target &&
+                                   external_kick_mode_mix < 0.000001f;
+            kick_voice_previous_level = amp_env_voice_attack ? amp_env_gain : 1.0f;
             raw_kick_age_samples = 0;
             const float sweep_ms = KickSweepTimeMs(kick_sweep_time);
             const float whole_note_ms = perf_quarter_note_ms*4.0f;
@@ -7846,7 +7996,20 @@ static void AudioCallback(
             // Keep the new strike at full level and release only the old
             // tail with a zero-slope 2 ms fade. The old tail is gone before
             // the new voice's 1 ms attack reaches its full transient.
-            voice.punch += previous_voice.punch * (1.0f-SmoothstepAdded(t));
+            // The outgoing hit continues at the level the amp envelope was
+            // passing (kick_voice_previous_level), compensated for the
+            // envelope's scheduled opening, so a gated-off tail is not
+            // brought back underneath the new hit.
+            float previous_level = kick_voice_previous_level;
+            if(previous_level < 1.0f)
+            {
+                const float open = AmpEnvVoiceOpenGain(
+                    kick_voice_handoff_age + uint32_t(clean_alignment.delay),
+                    previous_level, uint32_t(clean_alignment.delay));
+                previous_level = open > 0.0f ? previous_level / open : 0.0f;
+            }
+            voice.punch += previous_voice.punch * (1.0f-SmoothstepAdded(t)) *
+                           previous_level;
             if(++kick_voice_handoff_age >= RAW_909_TAIL_RELEASE_SAMPLES)
                 kick_voice_previous.active = false;
         }
@@ -7925,7 +8088,17 @@ static void AudioCallback(
             constexpr uint32_t attack_samples = uint32_t(0.001f*SAMPLE_RATE);
             constexpr uint32_t release_samples = uint32_t(0.020f*SAMPLE_RATE);
             const uint32_t age = raw_kick_age_samples;
-            if(age < attack_samples)
+            const uint32_t voice_open_end = amp_env_voice_attack
+                ? uint32_t(clean_alignment.delay) + KICK_VOICE_LATENCY_SAMPLES : 0u;
+            if(age < voice_open_end)
+            {
+                // Every generated hit reaches this point at full gain, however
+                // the previous hit's envelope ended; nothing gated is reopened.
+                amp_env_target = AmpEnvVoiceOpenGain(age, amp_env_trigger_start_gain,
+                                                     uint32_t(clean_alignment.delay));
+                amp_env_gain = amp_env_target;
+            }
+            else if(age < attack_samples)
                 amp_env_target = amp_env_trigger_start_gain +
                     (1.0f-amp_env_trigger_start_gain) *
                     SmoothstepAdded(float(age)/attack_samples);
