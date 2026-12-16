@@ -13,6 +13,14 @@ trap 'rm -rf "$work"' EXIT
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/sweep.cpp" -o "$work/sweep"
 "$work/sweep"
+# Output stage and aliasing: long renders (~1 h of audio), so no sanitizers.
+"${CXX:-c++}" -std=c++17 -O2 -w \
+  -I "$root/daisy-kick/host/stubs" "$here/output_stage.cpp" -o "$work/output_stage"
+"$work/output_stage"
+"${CXX:-c++}" -std=c++17 -O2 -w \
+  -I "$root/daisy-kick/host/stubs" "$here/distortion.cpp" -o "$work/distortion"
+"$work/distortion" > "$work/distortion.txt" || { cat "$work/distortion.txt"; exit 1; }
+tail -1 "$work/distortion.txt"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/reliability.cpp" -o "$work/reliability"
 "$work/reliability"

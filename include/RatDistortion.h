@@ -40,4 +40,44 @@ struct RatDistortion {
         previousInput=input;
         return amount<=0.f?input:output;
     }
+    // For a host that runs its own 4x polyphase interpolator and decimator
+    // (the Daisy kick): the Distortion pot's op-amp gain for `amount`, and
+    // one sample at 4x the rate given to SetSampleRate() through the same
+    // coupling high-pass, gain, diode knee and tone low-pass as Process(),
+    // without Process()'s interpolated substeps. The knee is antiderivative
+    // anti-aliased (RatKneeAdaa below). Process() is unchanged.
+    static float Drive(float amount){
+        amount=fminf(1.f,fmaxf(0.f,amount));
+        return 1.f+79.f*amount*amount;
+    }
+    template<class Knee>
+    float ProcessOversampled(float x,float drive,Knee& knee){
+        inputLp+=preA*(x-inputLp);
+        const float hp=x-inputLp;
+        const float clipped=.58f*knee.Process(hp*drive/.58f);
+        toneLp+=toneA*(clipped-toneLp);
+        return toneLp;
+    }
+};
+
+// First-order antiderivative anti-aliasing of tanh: the mean of tanh over
+// the segment between consecutive inputs, (F(u1)-F(u0))/(u1-u0) with
+// F(u) = log cosh u = |u| + log1p(exp(-2|u|)) - ln 2. Splitting off |u|
+// keeps it exact in float (|u1|-|u0| and u1-u0 are exact for nearby same-
+// sign values), so it adds no noise; near-equal inputs fall back to tanh at
+// the midpoint (the two agree to ~-100 dB there). Delays half a sample at
+// the rate it runs at. Separate from RatDistortion so that struct's layout
+// is unchanged for the Acid Seed.
+struct RatKneeAdaa {
+    float u0=0.f,g0=0.f;
+    void Reset(){u0=0.f;g0=.69314718f;}
+    static float LogTerm(float a){ // log1p(exp(-2a)), a >= 0
+        return a>40.f?0.f:(a>9.f?expf(-2.f*a):log1pf(expf(-2.f*a)));
+    }
+    float Process(float u){
+        const float a=fabsf(u),g=LogTerm(a),d=u-u0;
+        const float y=fabsf(d)>.02f?((a-fabsf(u0))+(g-g0))/d:tanhf(.5f*(u+u0));
+        u0=u;g0=g;
+        return y;
+    }
 };
