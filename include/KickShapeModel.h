@@ -63,6 +63,46 @@ inline float sweepMs(uint8_t shape, uint8_t sweepKnob){
   return shapeSweepMs(sweepTimeCC(sweepKnob)/127.f);
 }
 
+// The 909 pitch drop: one exponential from the trigger sample, linear in
+// frequency, settling on the note: f(t) = note * (1 + (R-1) * exp(-t/tau)).
+// R comes from SHAPE (shapeStartRatio), tau from SWEEP:
+//   tau = 0.40 * sweep time  (1.6 ms .. 23.2 ms at the centre .. 48 ms).
+// The old curve rose for 15% of the sweep time and then fell with
+// tau = 0.36 * sweep time; 0.40 makes the new drop reach one semitone above
+// the note at the same moment the old one did at the centre (~93 ms), so the
+// knob keeps its feel while the drop now starts at the trigger.
+inline float sweepTauMs(float sweepTimeMs){ return .40f * sweepTimeMs; }
+
+// WAVE (CC64): one phase-locked oscillator morphing sine -> saw -> square.
+// 0 = sine, 0.5 = saw, 1 = square. Every shape is scaled so its fundamental
+// is exactly sin(2 pi phase), so the sub is identical at every setting and
+// WAVE only adds harmonics: saw = sum sin(k t)/k, square = sum_odd sin(k t)/k.
+// Both are zero at phase 0.5, where every hit starts.
+struct WaveMix { float saw, square; };
+inline WaveMix waveMix(float wave){
+  const float w = clamp01(wave);
+  return w <= .5f ? WaveMix{2.f * w, 0.f} : WaveMix{2.f - 2.f * w, 2.f * w - 1.f};
+}
+inline float sawNaive(float phase){ return 1.57079633f * (1.f - 2.f * phase); }
+inline float squareNaive(float phase){ return phase < .5f ? .785398163f : -.785398163f; }
+// Two-sample polyBLEP residual for a unit upward step, t = phase from the
+// edge in cycles. Used by the controller preview; the Seed uses a longer
+// band-limited step (see KickBlepTable in the firmware).
+inline float polyBlep(float t, float dt){
+  if (t < dt){ t /= dt; return t + t - t * t - 1.f; }
+  if (t > 1.f - dt){ t = (t - 1.f) / dt; return t * t + t + t + 1.f; }
+  return 0.f;
+}
+// WAVE's added harmonics (zero fundamental) at one phase, for previews.
+inline float waveLayer(float phase, float dt, float wave, float sine){
+  const WaveMix m = waveMix(wave);
+  if (m.saw <= 0.f && m.square <= 0.f) return 0.f;
+  float half = phase + .5f; half -= floorf(half);
+  const float saw = sawNaive(phase) + 3.14159265f * polyBlep(phase, dt);
+  const float square = squareNaive(phase) + 1.57079633f * (polyBlep(phase, dt) - polyBlep(half, dt));
+  return m.saw * (saw - sine) + m.square * (square - sine);
+}
+
 // KickCurveExponent: the sweep falls as exp(-6.9 u^g), u = t / sweep time.
 inline float curveExponent(uint8_t cc){
   return cc <= 64 ? .5f + .5f * cc / 64.f : 1.f + 1.5f * (cc - 64) / 63.f;
@@ -126,42 +166,33 @@ struct KickShapeInputs {
   int32_t elapsedMs = -1;     // since this channel's last hit; < 0 = idle
 
   // Everything that changes the picture (the cursor's elapsedMs does not).
-  // KickShape::compute() and kickViewMs() read only these four; comparing
-  // HARM/TUNE/TMOD/tempo too re-simulated the whole kick on every frame
+  // KickShape::compute(), the WAVE layer and kickViewMs() read only these;
+  // comparing TUNE/TMOD/tempo too re-simulated the whole kick on every frame
   // while one of those knobs was turning, for an identical picture.
   bool sameShape(const KickShapeInputs& o) const {
     return note == o.note && shape == o.shape && sweepTime == o.sweepTime &&
-           decay == o.decay;
+           decay == o.decay && wave == o.wave;
   }
 };
 
 // A scope preview of the raw oscillator and its short harmonic attack shoulder.
 struct KickShape {
-  float f0 = 55, depth = 0, sweepMs = 28, decayS = .127f;
-  float peakRatio = 1, startRatio = 1, riseMs = 4.7f, bodyHoldMs = 100.f;
+  float f0 = 55, depth = 0, sweepMs = 28, tauMs = 11.2f, decayS = .127f;
+  float peakRatio = 1, bodyHoldMs = 100.f;
 
   void compute(const KickShapeInputs& in){
     using namespace kickdaisy;
     f0 = noteHz(in.note);
     peakRatio = shapeStartRatio(in.shape / 127.f);
-    startRatio = 1.f + .28f * (peakRatio - 1.f);
     depth = peakRatio - 1.f;
     sweepMs = kickdaisy::sweepMs(in.shape, in.sweepTime);
+    tauMs = sweepTauMs(sweepMs);
     decayS = decaySeconds(in.decay,in.bpm);
-    riseMs = fmaxf(.5f, sweepMs * .15f);
   }
 
+  // KickVoice's pitch: one exponential drop from the peak, from the trigger.
   float pitchHz(float ms) const {
-    float tauMs = fmaxf(.5f, sweepMs * .36f);
-    float ratio;
-    if (ms < riseMs) {
-      float u = kickdaisy::clamp01(ms / riseMs);
-      float r = u*u*(3.f-2.f*u);
-      ratio = startRatio + (peakRatio-startRatio)*r;
-    } else {
-      ratio = 1.f + depth * expf(-(ms-riseMs) / tauMs);
-    }
-    return f0 * ratio;
+    return f0 * (1.f + depth * expf(-ms / tauMs));
   }
   float envelope(float ms) const {
     float age = ms - bodyHoldMs;
@@ -169,24 +200,20 @@ struct KickShape {
   }
 };
 
-// HARMONICS as a picture, w x h pixels at (x, y). It starts at the existing
-// sine and smoothly adds phase-locked partials toward a fuller, harder kick.
+// WAVE as a picture, w x h pixels at (x, y): one cycle of the oscillator,
+// sine at 0, saw at the middle, square at the top, scaled to fill the box.
 template <class D>
 void drawWaveIcon(D& d, int x, int y, int w, int h, uint8_t wave, uint16_t white){
   const float m = wave / 127.f;
-  const float h2 = .62f * m;
-  const float h3 = .26f * m * m;
-  const float h5 = .12f * m * m * m;
+  const kickdaisy::WaveMix mix = kickdaisy::waveMix(m);
+  const float peak = 1.f + mix.saw * .57079633f - mix.square * .21460184f;
   int prev = -1;
   for (int i = 0; i < w; i++){
     float ph = (float)i / (w - 1);       // one cycle
+    if (ph >= 1.f) ph = .9999f;
     const float fundamental = sinf(ph * 6.2831853f);
-    float v = fundamental
-      + h2 * sinf(ph * 12.5663706f)
-      - h3 * sinf(ph * 18.8495559f)
-      + h5 * sinf(ph * 31.4159265f);
-    v *= 1.f / sqrtf(1.f + .125f*h2*h2 + .5f*h3*h3 + .5f*h5*h5);
-    v = fmaxf(-1.f, fminf(1.f, v));
+    float v = fundamental + kickdaisy::waveLayer(ph, 0.f, m, fundamental);
+    v = fmaxf(-1.f, fminf(1.f, v / peak));
     int yy = y + (int)lroundf((1.f - v) * .5f * (h - 1));
     if (prev >= 0) d.drawLine(x + i - 1, prev, x + i, yy, white);
     prev = yy;
@@ -256,10 +283,16 @@ void drawKickShape(D& d, const KickShapeInputs& in, uint16_t white, uint16_t inv
     float phase = .5f;
     int prevX = 0, prevY = 0;
     const int n = (int)(viewMs * .001f * sr);
+    // KickVoice's punch layers: SHAPE scales the 6 ms attack shoulder and the
+    // 20..100 ms 2nd/3rd "hammer"; SHAPE 0 is the plain sustained bass sine.
+    const float shapeX = in.shape / 127.f;
+    const float character = kickdaisy::smooth(shapeX * 5.f);
+    const float hammer = sqrtf(shapeX);
+    const float wave = in.shape ? in.wave / 127.f : 0.f;
     for (int i = 0; i < n; i++){
       float ms = i * 1000.f / sr;
       float f = k.pitchHz(ms);
-      float attack = expf(-ms / 6.f);
+      float attack = character * expf(-ms / 6.f);
       // sin(2..7 theta) from one sine/cosine pair: sin((m+1)t) =
       // 2cos(t)sin(mt) - sin((m-1)t). Same waveform, two calls instead of five.
       const float th = phase * 6.2831853f;
@@ -270,10 +303,14 @@ void drawKickShape(D& d, const KickShapeInputs& in, uint16_t white, uint16_t inv
       const float s5 = c2 * s4 - s3;
       const float s6 = c2 * s5 - s4;
       const float s7 = c2 * s6 - s5;
-      float body = s1 + .037f*s2
-                   + (-.05f-.25f*attack)*s3
-                   + .22f*attack*s5
-                   - .05f*attack*s7;
+      float body = s1 + character * attack * (-.30f*s3 + .22f*s5 - .05f*s7);
+      if (ms >= 20.f && ms <= 100.f){
+        const float t = (ms - 20.f) / 80.f;
+        const float bump = t < .25f ? kickdaisy::smooth(t / .25f)
+                                    : 1.f - kickdaisy::smooth((t - .25f) / .75f);
+        body += hammer * bump * (.24f*s2 - .13f*s3);
+      }
+      body += kickdaisy::smooth(ms) * kickdaisy::waveLayer(phase, f / sr, wave, s1);
       float y = .55f * k.envelope(ms) * body;
       int yy = mid - (int)lroundf(y * half);
       int x = (int)(127.f * ms / viewMs); if (x > 127) x = 127;
