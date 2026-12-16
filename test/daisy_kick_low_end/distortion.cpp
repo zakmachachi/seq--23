@@ -123,6 +123,9 @@ struct Setup
     int model = 0, mackie = 0, tube = 0, rat = 0;   // CC values
     int layers = 0, bpf_gain = 89, bpf_cc[3] = {35, 65, 95};
     int line = 64, comp_on = 0, comp_amt = 0, dub = 0, reverb = 0;
+    // BPF MIX (CC75), the return bank after the distortion. Off unless a
+    // row names it, so the other rows keep measuring the EQ and the models.
+    int bank = 0;
 };
 static void Apply(const Setup& s, int wave, int shape, int decay, bool extkick)
 {
@@ -131,6 +134,7 @@ static void Apply(const Setup& s, int wave, int shape, int decay, bool extkick)
     CC(CC_MACKIE_AMOUNT, s.mackie); CC(CC_TUBE_AMOUNT, s.tube); CC(CC_RAT_AMOUNT, s.rat);
     CC(CC_BPF_LAYER1_FREQUENCY, s.bpf_cc[0]); CC(CC_BPF_LAYER2_FREQUENCY, s.bpf_cc[1]); CC(CC_BPF_LAYER3_FREQUENCY, s.bpf_cc[2]);
     CC(CC_BPF_LAYER_COUNT, s.layers); CC(CC_MIX_BPF_GAIN, s.bpf_gain);
+    CC(CC_BPF_RETURN_MIX, s.bank);
     CC(CC_MIX_LINE_GAIN, s.line);
     CC(CC_KICK_COMP_AMOUNT, s.comp_amt); CC(CC_KICK_COMP_ENABLE, s.comp_on);
     CC(CC_KICK_DUB_ECHO, s.dub); CC(CC_MACRO_FX_REVERB, s.reverb);
@@ -217,6 +221,13 @@ int main(int argc, char** argv)
     add("bpf max + rat 127", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.model=2; s.rat=127; });
     add("bpf max + tube 127", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.model=1; s.tube=127; });
     add("bpf max + line +21dB", [](Setup& s){ s.layers=127; s.bpf_gain=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.line=127; });
+    // The return bank at its default level (4x) and at full (8x), three
+    // layers on f0 with the EQ at default gain, as the sequencer sends it.
+    add("bank 4x", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; });
+    add("bank 4x + mackie 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; s.mackie=127; });
+    add("bank 4x + tube 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; s.model=1; s.tube=127; });
+    add("bank 4x + rat 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=64; s.model=2; s.rat=127; });
+    add("bank 8x + mackie 127", [](Setup& s){ s.layers=127; s.bpf_cc[0]=s.bpf_cc[1]=s.bpf_cc[2]=-1; s.bank=127; s.mackie=127; });
     add("dub echo", [](Setup& s){ s.dub=127; });
     add("dub echo + line +12dB", [](Setup& s){ s.dub=127; s.line=100; });
     printf("distortion: production callback, 2-sample blocks, steady state, 65536-pt Kaiser(20)\n");
@@ -271,6 +282,17 @@ int main(int argc, char** argv)
         // stacked on it is not a kick: the kick rows stay below -85.
         {"ext 1.9k", "bpf max + mackie 127", -51, "3 BPF bands on the tone into Mackie (before -26)"},
         {"ext 5.3k", "bpf max + mackie 127", -69, "3 BPF bands on the tone into Mackie (before -61)"},
+        // The return bank (BPF MIX). Its two soft clips run at 48 kHz, as
+        // they did on 12 September: the worst-case CPU has no room for a
+        // third 4x island beside the model's. On the sine kick, which is
+        // all the sequencer can now play, every bank row meets the default
+        // (-83.7 dB at worst). A steady high tone on EXT IN with three
+        // bands stacked on it squares the bank's feed and aliases; so does
+        // the square oscillator, which the sequencer no longer reaches.
+        // These three come last: the last match sets a row's bound.
+        {"kick46 square", "bank", -65, "return bank on the square oscillator (not reachable from the sequencer)"},
+        {"ext 1.9k", "bank", -44, "return bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
+        {"ext 5.3k", "bank", -45, "return bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
     };
     for(const Row& row : rows)
     {

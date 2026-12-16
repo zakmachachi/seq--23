@@ -150,7 +150,7 @@ SimpleSequencer::SimpleSequencer()
     kickMenu1ReverbSelected[c] = false;
     kickSweepTime[c] = 64;
     kickTailMod[c] = 0;
-    kickWave[c] = 0;
+    kickBpfMix[c] = 64;
     kickRatchetProb[c] = 0;
     kickExtrasAreFills[c] = 0;
     for(unsigned i=0;i<6;++i){hooverParam[c][i]=softsynth::HOOVER_DEFAULTS[i];screechParam[c][i]=softsynth::SCREECH_DEFAULTS[i];}
@@ -1998,9 +1998,14 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
         break;
       }
       case 1: { // Pot 2: Scale selection — store only (next regenerate applies it)
-        // Kick channel: knob 2 is unused. It was HARM (CC64, sine -> saw ->
-        // square); the kick is now always the sine and CC64 is held at 0.
-        if (isKickChannel(ch)) break;
+        if (isKickChannel(ch)){
+          // Kick channel: BPF MIX (CC75), the level of the Seed's resonant
+          // bank after the distortion: 0 = off, 64 = 4x (default), 127 = 8x.
+          // The knob was HARM (CC64), which was removed.
+          kickBpfMix[ch] = (uint8_t)constrain((int)kickBpfMix[ch] + ticks * 2, 0, 127);
+          Serial.print("KICK BPF MIX="); Serial.println(kickBpfMix[ch]);
+          break;
+        }
         int mode = (int)euclidScaleMode[ch];
         if (mode <= 0) mode = 1;
         mode += ticks;
@@ -2380,7 +2385,7 @@ void SimpleSequencer::saveState() {
     data.savedNumSteps[c]           = numSteps[c];
     data.savedKickSweepTime[c]      = kickSweepTime[c];
     data.savedKickTailMod[c]        = kickTailMod[c];
-    data.savedKickWave[c]           = kickWave[c];
+    data.savedKickWave[c]           = 0x80 | (kickBpfMix[c] & 0x7F); // bit 7 marks a BPF MIX value
     data.savedAcidCompAmount[c]     = acidCompAmount[c];
     data.savedAcidCompEnabled[c]    = acidCompEnabled[c]?1:0;
     data.savedAcidOutputLevel[c]    = acidOutputLevel[c];
@@ -2511,7 +2516,9 @@ void SimpleSequencer::loadState() {
       for (uint8_t c = 0; c < NUM_CHANNELS; c++){
         kickSweepTime[c] = data.savedKickSweepTime[c] <= 127 ? data.savedKickSweepTime[c] : 64;
         kickTailMod[c]     = (v18 && data.savedKickTailMod[c] <= 127) ? data.savedKickTailMod[c] : 0;
-        kickWave[c]      = 0; // HARM was removed: a saved value is ignored
+        // The slot held HARM (0..127) until HARM was removed; it now holds
+        // BPF MIX with bit 7 set. An old save gets the default.
+        kickBpfMix[c]    = (data.savedKickWave[c] & 0x80) ? (data.savedKickWave[c] & 0x7F) : 64;
       }
     }
     microTimeUi[TG_ACID]=isV26&&data.savedAcidTime<=127?data.savedAcidTime:microtiming::UI_CENTRE;
@@ -2587,7 +2594,7 @@ static uint8_t machinePoolMax(uint8_t machine){
 }
 
 // Per-step kick fill CCs: slot 0 = active BPF layer count (0..3).
-static const uint8_t FILL_CC[] = {47, 78, 79, 64, 77};
+static const uint8_t FILL_CC[] = {47, 78, 79, 75, 77}; // slot 3: BPF MIX (was HARM, CC64)
 static const uint8_t KICK_COUNT_VALUES[] = {0, 42, 85, 127};
 
 // 255 means "use the dialled-in BPF layer count", the non-random default.
@@ -3348,7 +3355,7 @@ void SimpleSequencer::captureChannel(ChannelSnapshot& out, uint8_t ch){
   out.randomSlideProb = randomSlideProb[ch];
   out.kickSweepTime   = kickSweepTime[ch];
   out.kickTailMod     = kickTailMod[ch];
-  out.kickWave        = kickWave[ch];
+  out.kickBpfMix      = kickBpfMix[ch];
   out.valid = true;
 }
 
@@ -3367,7 +3374,7 @@ void SimpleSequencer::restoreChannel(ChannelSnapshot& in){
   randomSlideProb[ch] = in.randomSlideProb;
   kickSweepTime[ch]   = in.kickSweepTime;
   kickTailMod[ch]     = in.kickTailMod;
-  kickWave[ch]        = in.kickWave;
+  kickBpfMix[ch]      = in.kickBpfMix;
   // Deliberately still valid: several lanes can be committed inside one
   // Function hold, and each needs to undo its own gesture from the same
   // pre-Function state. The owner clears it.
@@ -5612,7 +5619,7 @@ void SimpleSequencer::drawNotesView(){
 
   // ── 2x3 PARAM GRID (columns line up with the 6 pots) ────────────
   // Row 1 = pots 1-3 (KEY / SCALE / SPREAD), Row 2 = pots 4-6 (SLIDE / GATE / VEL).
-  // Kick keeps KEY, leaves knob 2 empty and uses SPREAD / PUMP / TMOD / TUNE.
+  // Kick keeps KEY and uses BPF MIX / SPREAD / PUMP / TMOD / TUNE.
   const int colX[3] = {2, 45, 88};
   const int lblY1 = 21, valY1 = 31; // row 1
   const int lblY2 = 44, valY2 = 54; // row 2 (54..60 fits under 64)
@@ -5621,13 +5628,18 @@ void SimpleSequencer::drawNotesView(){
   // Row 1 labels
   display.setCursor(colX[0], lblY1); display.print("KEY");
   bool kick = isKickChannel(ch);
-  if (!kick){ display.setCursor(colX[1], lblY1); display.print("SCALE"); }
+  display.setCursor(colX[1], lblY1); display.print(kick ? "BPFMIX" : "SCALE");
   display.setCursor(colX[2], lblY1); display.print("SPRD");
   // Row 1 values
   display.setCursor(colX[0], valY1);
   display.print(noteNames[p % 12]); display.print((int)(p / 12) - 1);
   display.setCursor(colX[1], valY1);
-  if (!kick) display.print(scaleNames[sm]);
+  if (kick){
+    // 100% is the default level (4x on the Seed); the knob reaches 200%.
+    if (kickBpfMix[ch]) { display.print((uint16_t)kickBpfMix[ch] * 200 / 127); display.print('%'); }
+    else display.print("OFF");
+  }
+  else display.print(scaleNames[sm]);
   display.setCursor(colX[2], valY1);
   display.print(octaveSpread[ch]);
 
@@ -6014,7 +6026,7 @@ void SimpleSequencer::drawKickShapeView(){
   in.shape = ks.kickShape;
   in.sweepTime = kickSweepTime[ch];
   in.velocity = channelVelocity[ch];
-  in.wave = kickWave[ch];
+  in.wave = 0; // the oscillator is always the sine
   in.decay = ks.decay;
   in.tailOn = ks.tailDelayEnabled;
   in.tailAmount = ks.tailDelayAmount;
@@ -6884,8 +6896,8 @@ void SimpleSequencer::updateKickShapeCC(uint8_t ch,uint8_t stepOverride){
   if (sweep != fillCCLastSent[1]){ fillCCLastSent[1] = sweep; queueFillCC(1, sweep); }
   uint8_t curve = kickTailMod[ch] & 0x7F;
   if (curve != fillCCLastSent[2]){ fillCCLastSent[2] = curve; queueFillCC(2, curve); }
-  uint8_t wave = kickWave[ch] & 0x7F;
-  if (wave != fillCCLastSent[3]){ fillCCLastSent[3] = wave; queueFillCC(3, wave); }
+  uint8_t bpfMix = kickBpfMix[ch] & 0x7F;
+  if (bpfMix != fillCCLastSent[3]){ fillCCLastSent[3] = bpfMix; queueFillCC(3, bpfMix); }
 }
 
 void SimpleSequencer::queueFillCC(uint8_t slot, uint8_t value){

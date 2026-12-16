@@ -237,6 +237,7 @@ static volatile float param_line_gain    = 1.00f;   /* CC53, bipolar +/-15 dB ou
 static volatile float param_mackie_gain  = 0.65f;   /* CC54, max 1.25 */
 static volatile float param_tube_gain    = 0.60f;   /* CC55, max 1.25 */
 static volatile float param_bpf_gain     = 0.70f;   /* CC56, pre-drive BPF blend 0..1 */
+static volatile float param_bpf_return   = 4.00f;   /* CC75, BPF MIX: return bank level, max 8.0 */
 static volatile float param_sub_gain     = 1.00f;   /* CC57, clean low-shelf boost 0..15 dB endpoint */
 static volatile float param_punch_gain   = 1.00f;   /* CC58, clean LPF lane gain 0..1 */
 static volatile float param_reverb_amount = 0.0f;   /* CC36, FX page  */
@@ -245,6 +246,7 @@ static volatile float param_reverb_amount = 0.0f;   /* CC36, FX page  */
 static constexpr float PARAM_MACKIE_GAIN_MAX  = 1.25f;
 static constexpr float PARAM_TUBE_GAIN_MAX    = 1.25f;
 static constexpr float PARAM_BPF_GAIN_MAX     = 1.0f;
+static constexpr float PARAM_BPF_RETURN_MAX   = 8.0f;
 static constexpr float PARAM_SUB_GAIN_MAX     = 1.00f;
 // PUNCH is the clean-lane fader. It never changes oscillator or dirty drive.
 
@@ -258,6 +260,7 @@ static volatile float param_line_gain_target    = 1.00f;
 static volatile float param_mackie_gain_target  = 0.65f;
 static volatile float param_tube_gain_target = 0.60f;
 static volatile float param_bpf_gain_target     = 0.70f;
+static volatile float param_bpf_return_target   = 4.00f;
 static constexpr float PARAM_GAIN_SLEW = 0.06f;
 
 /* Reverb control is normalized 0..1; dry remains at unity. */
@@ -539,6 +542,7 @@ static constexpr uint8_t CC_MIX_LINE_GAIN           = 53;
 static constexpr uint8_t CC_MIX_MACKIE_GAIN         = 54;
 static constexpr uint8_t CC_MIX_TUBE_GAIN        = 55;
 static constexpr uint8_t CC_MIX_BPF_GAIN            = 56;
+static constexpr uint8_t CC_BPF_RETURN_MIX          = 75; // BPF MIX (Menu 1 knob 2)
 static constexpr uint8_t CC_MIX_SUB_GAIN            = 57;
 static constexpr uint8_t CC_MIX_PUNCH_GAIN          = 58;
 static constexpr uint8_t CC_MIX_EXT_KICK_MODE      = 59;
@@ -4558,6 +4562,195 @@ struct MacroBpfBank
 };
 static MacroBpfBank macro_bpf_bank;
 
+/* ============================================================
+   MACRO 4 — RESONANT RETURN BANK, AFTER THE DISTORTION
+   ============================================================
+
+   The audible BPF of 12 September (bcf557a), restored. The bells above
+   push the bands into the distortion; this bank then filters what comes
+   out of it, so the bands colour the distorted tail and not only the
+   strike. Per layer, as it was then:
+
+       source  = SoftClip(feed * 1.80)
+       band    = band-pass(source), Q 1.7 at 115 Hz rising to 5.2
+       band    = SoftClip(band * (2.70 + 0.30 i))
+       level   = (0.31 + 0.055 i) * BPF MIX * count * mids * tilt
+
+   BPF MIX is CC75, 0..8x, 4x by default. tilt weights a layer by its
+   frequency (x0.40 at 115 Hz, x1.85 at 3.2 kHz) so a low layer stays off
+   the punch and sub; count is x0.89 for two layers and x0.80 for three;
+   mids takes 10 % off between about 500 Hz and 1.8 kHz. The sum is ADDED
+   to the kick, so it cannot cut anything, and both soft clips bound it.
+
+   The feed is the kick as it leaves the distortion stage, high-passed by
+   two poles at 120 Hz as the distortion's return was then, with the
+   kick's settled fundamental notched out. The bank then was fed the
+   punch and the distortion's return but never the sub lane; the kick is
+   one oscillator now, so the notch is what keeps the sub out, and with
+   no model the bank acts on the strike only, as it did. Only this feed
+   is filtered: neither kick layer is. With no model the feed is the
+   clean kick without the bells' boost.
+
+   The filters are TPT state-variable band-passes (k * band, unity peak
+   gain), retuned at 1 kHz with a per-sample ramp like the bells, so the
+   pad 13 sweep does not zipper. Layer count 0 or BPF MIX 0 is an exact
+   bypass: the bank returns 0 and is not run.
+   ============================================================ */
+struct MacroBpfReturnBank
+{
+    struct Band
+    {
+        float ic1 = 0.f, ic2 = 0.f;
+        float a1 = 0.f, a2 = 0.f, a3 = 0.f, k = 0.f;
+        float d1 = 0.f, d2 = 0.f, d3 = 0.f, dk = 0.f;
+        float t1 = 0.f, t2 = 0.f, t3 = 0.f, tk = 0.f;
+        void Clear(){ ic1 = ic2 = 0.f; }
+        void Target(float hz, float q, bool snap)
+        {
+            const float half_w = PI * ClampAdded(hz, 20.f, 0.45f * SAMPLE_RATE) / SAMPLE_RATE;
+            const float g = sinf(half_w) / cosf(half_w);
+            tk = 1.f / q;
+            t1 = 1.f / (1.f + g * (g + tk)); t2 = g * t1; t3 = g * t2;
+            if(snap){ a1 = t1; a2 = t2; a3 = t3; k = tk; d1 = d2 = d3 = dk = 0.f; return; }
+            constexpr float inv = 1.f / 48.f;
+            d1 = (t1 - a1) * inv; d2 = (t2 - a2) * inv; d3 = (t3 - a3) * inv; dk = (tk - k) * inv;
+        }
+        void Step(bool last)
+        {
+            if(last){ a1 = t1; a2 = t2; a3 = t3; k = tk; d1 = d2 = d3 = dk = 0.f; }
+            else { a1 += d1; a2 += d2; a3 += d3; k += dk; }
+        }
+        float Process(float x)
+        {
+            const float v3 = x - ic2;
+            const float v1 = a1 * ic1 + a2 * v3;
+            const float v2 = ic2 + a2 * ic1 + a3 * v3;
+            ic1 = 2.f * v1 - ic1;
+            ic2 = 2.f * v2 - ic2;
+            return k * v1;
+        }
+    };
+    Band bands[3];
+    float configured_hz[3] = {};
+    float layer_gain[3] = {}, layer_tilt[3] = {1.f, 1.f, 1.f}, layer_mids[3] = {1.f, 1.f, 1.f};
+    float feed_hp_1 = 0.f, feed_hp_2 = 0.f;
+    Biquad feed_notch;
+    float notch_hz = 0.f;
+    unsigned update_samples = 0, ramp_samples = 0;
+    bool idle = true;
+    // Two poles at 120 Hz: expf(-2*pi*120/48000).
+    static constexpr float FEED_HP_POLE_A = 0.98441477f;
+    // The feed's level into the first soft clip and the bank's level in
+    // the kick, set so that three layers at 330/700/1450 Hz, BPF MIX 4x,
+    // do to a full-Mackie tail what the bank did then (see
+    // test/daisy_kick_low_end/return_bank.cpp).
+    static constexpr float FEED_GAIN = 2.0f;
+    static constexpr float RETURN_LEVEL = 0.25f;
+    // Called on every kick trigger with the settled fundamental.
+    void SetFundamental(float hz)
+    {
+        hz = ClampAdded(hz, 24.0f, 120.0f);
+        if(fabsf(hz - notch_hz) < 0.01f) return;
+        notch_hz = hz;
+        feed_notch.SetNotch(hz, CHARACTER_FUNDAMENTAL_NOTCH_Q);
+    }
+    void ClearFeed(){ feed_hp_1 = feed_hp_2 = 0.f; feed_notch.Reset(); }
+
+    // ~0 below 500 Hz, 1 through the central mids, 0 again above 1.8 kHz.
+    static float MidWindow(float hz)
+    {
+        const float rise = SmoothstepAdded(Clamp01Added((hz - 500.f) / 200.f));
+        const float fall = 1.f - SmoothstepAdded(Clamp01Added((hz - 1400.f) / 400.f));
+        return Clamp01Added(rise * fall);
+    }
+    void Tune(int i, float hz, bool snap)
+    {
+        // Position on a log axis from 115 Hz to 3.2 kHz, ln(3200/115) =
+        // 3.32603 (log1pf is already linked; logf would add 1 KB).
+        const float normalized =
+            Clamp01Added(log1pf(hz / 115.f - 1.f) / 3.32603f);
+        const float mids = MidWindow(hz);
+        float q = (1.70f + normalized * 2.60f + float(i) * 0.30f) * (1.f - mids * 0.10f);
+        if(q > 5.20f) q = 5.20f;
+        layer_tilt[i] = 0.40f + normalized * 1.45f;
+        layer_mids[i] = 1.f - mids * 0.10f;
+        bands[i].Target(hz, q, snap);
+        configured_hz[i] = hz;
+    }
+    void Reset(const float* hz)
+    {
+        for(int i = 0; i < 3; ++i){ bands[i].Clear(); layer_gain[i] = 0.f; Tune(i, hz[i], true); }
+        ClearFeed();
+        if(notch_hz == 0.f) SetFundamental(55.f);
+        update_samples = ramp_samples = 0;
+        idle = true;
+    }
+    // Follows the bells' (smoothed) centres at the same 1 kHz rate.
+    void Update(const float* hz, unsigned samples)
+    {
+        update_samples += samples;
+        if(update_samples < 48) return;
+        update_samples = 0;
+        if(ramp_samples){ for(Band& band : bands) band.Step(true); ramp_samples = 0; }
+        bool changed = false;
+        for(int i = 0; i < 3; ++i)
+        {
+            if(fabsf(hz[i] - configured_hz[i]) < hz[i] * .0001f) continue;
+            Tune(i, hz[i], false);
+            changed = true;
+        }
+        if(changed) ramp_samples = 48;
+    }
+    // Returns what to add to the kick.
+    float Process(float feed, float mix)
+    {
+        const int count = macro_bpf_layer_count_latched;
+        if(mix <= 0.f || (count == 0 && layer_gain[0] == 0.f &&
+                          layer_gain[1] == 0.f && layer_gain[2] == 0.f))
+        {
+            if(!idle)
+            {
+                for(int i = 0; i < 3; ++i){ bands[i].Clear(); layer_gain[i] = 0.f; }
+                ClearFeed();
+                idle = true;
+            }
+            return 0.f;
+        }
+        idle = false;
+        feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_1);
+        feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_2);
+        feed = feed_notch.Process(feed);
+        const float source = SoftClip(feed * (FEED_GAIN * 1.80f));
+        const float count_compensation = count >= 3 ? 0.80f : (count == 2 ? 0.89f : 1.0f);
+        const bool ramping = ramp_samples > 0;
+        const bool last = ramp_samples == 1;
+        constexpr float layer_smooth_a = 0.99135701f; // ~2.4 ms
+        float added = 0.f;
+        for(int i = 0; i < 3; ++i)
+        {
+            if(ramping) bands[i].Step(last);
+            const float target = i < count ? 1.f : 0.f;
+            layer_gain[i] = target + (layer_gain[i] - target) * layer_smooth_a;
+            if(target == 0.f && layer_gain[i] < .0001f)
+            {
+                if(layer_gain[i] != 0.f){ layer_gain[i] = 0.f; bands[i].Clear(); }
+                continue;
+            }
+            float band = bands[i].Process(source);
+            band = SoftClip(band * (2.70f + float(i) * 0.30f));
+            added += band * layer_gain[i] * (0.31f + float(i) * 0.055f) *
+                     layer_mids[i] * layer_tilt[i];
+        }
+        if(ramping) --ramp_samples;
+        added *= mix * count_compensation * RETURN_LEVEL;
+        if(isfinite(added)) return added;
+        for(Band& band : bands) band.Clear();
+        ClearFeed();
+        return 0.f;
+    }
+};
+static MacroBpfReturnBank macro_bpf_return_bank;
+
 // Symmetric 97-tap anti-imaging/anti-alias FIR at 192 kHz. Coefficients are
 // generated by test/daisy_kick_low_end/design_oversampling.py. Each filter
 // delays 12 base-rate samples; the round trip delays exactly 24 samples.
@@ -4830,7 +5023,10 @@ struct OutputLimiterCeiling
         // unity, so a loud moment never leaves the output 0.5 dB down.
         if(required <= held) held = required;
         else if(required >= 1.0f || required > held * RELEASE_HYSTERESIS)
-            held = held > 0.9999f ? required : held + (required - held) * RELEASE_A;
+            // Snap from 0.9998: in float the release stops advancing at
+            // 0.999857 (its step falls under half an ulp), so a 0.9999
+            // snap was never reached and the gain stayed 0.0012 dB low.
+            held = held > 0.9998f ? required : held + (required - held) * RELEASE_A;
         // Two 5-sample moving averages: a smooth 9-sample duck. The signal
         // is delayed 12 samples ahead of the multiply, so every gain averaged
         // into the multiply that meets a peak already includes that peak's
@@ -5290,6 +5486,9 @@ struct MacroCharacterProcessor
     };
 
     SwitchState switch_state = SwitchState::STABLE;
+    // How much of ProcessWet()'s last output is the layered (distorted +
+    // clean) kick; the rest is the EQ'd kick. For the return bank's feed.
+    float layer_mix = 0.0f;
     uint8_t active_model = 0;
     uint8_t desired_model = 0;
     float transition_gain = 1.0f;
@@ -5497,6 +5696,7 @@ struct MacroCharacterProcessor
                 else PrepareMackie();
 
                 switch_state = SwitchState::FADE_FROM_ZERO;
+                layer_mix = 0.0f;
                 return dry_input;
             }
         }
@@ -5515,7 +5715,10 @@ struct MacroCharacterProcessor
         }
 
         float output = dry_input + (selected - dry_input) * transition_gain;
-        return AudioValueSafe(output) ? output : dry_input;
+        if(!AudioValueSafe(output)){ layer_mix = 0.0f; return dry_input; }
+        layer_mix = amount > CHARACTER_HEAVY_PROCESS_EPSILON
+            ? amount * transition_gain : 0.0f;
+        return output;
     }
 
     float ProcessWet(float input) { return ProcessWet(input, input, input); }
@@ -7676,6 +7879,10 @@ static bool HandleSixMacroCC(
             param_bpf_gain_target = v * PARAM_BPF_GAIN_MAX;
             return true;
 
+        case CC_BPF_RETURN_MIX:
+            param_bpf_return_target = v * PARAM_BPF_RETURN_MAX;
+            return true;
+
         case CC_MIX_SUB_GAIN:
             param_sub_gain = v * PARAM_SUB_GAIN_MAX;
             return true;
@@ -8388,6 +8595,7 @@ static void AudioCallback(
                                       !external_kick_mode_target;
         // The restored Tube return notches out this hit's fundamental.
         macro_character_processor.SetFundamental(kick_frequency);
+        macro_bpf_return_bank.SetFundamental(kick_frequency);
         if(!external_kick_mode_target && !suppress_new_hit)
             TriggerKickVoice(last_velocity);
         macro_bpf_layer_count_latched = raw_held_kick_bpf ? 3 : macro_bpf_layer_count;
@@ -8421,11 +8629,19 @@ static void AudioCallback(
     raw_bpf_gain_smooth +=
         (param_bpf_gain_target - raw_bpf_gain_smooth) * PARAM_GAIN_SLEW;
     param_bpf_gain = raw_bpf_gain_smooth;
+    {
+        float mix = param_bpf_return;
+        const float target = param_bpf_return_target;
+        mix += (target - mix) * PARAM_GAIN_SLEW;
+        if(fabsf(target - mix) < .0001f) mix = target; // lands on 0 exactly
+        param_bpf_return = mix;
+    }
     param_line_gain +=
         (param_line_gain_target - param_line_gain) * PARAM_GAIN_SLEW;
     param_tube_gain +=
         (param_tube_gain_target - param_tube_gain) * PARAM_GAIN_SLEW;
     macro_bpf_bank.Update(static_cast<unsigned>(size));
+    macro_bpf_return_bank.Update(macro_bpf_bank.current_hz, static_cast<unsigned>(size));
 
     PROF_END(PROF_PRE);
     for(size_t i = 0; i < size; ++i)
@@ -8500,6 +8716,13 @@ static void AudioCallback(
         float dry = clean_alignment.Process(banded);
         float output_sample =
             macro_character_processor.ProcessWet(plain, dry, banded);
+        // The return bank hears the kick as it leaves the distortion
+        // stage, with the EQ'd part swapped for the clean kick, and adds
+        // its resonant bands on top.
+        output_sample += macro_bpf_return_bank.Process(
+            output_sample + (plain - dry) *
+                (1.0f - macro_character_processor.layer_mix),
+            param_bpf_return);
         PROF_END(PROF_CHAR);
 
         output_sample = held_fx_engine.ProcessKick(output_sample);
@@ -9216,6 +9439,7 @@ static void ResetAudioDspState()
     added_performance_fx.Reset();
 
     macro_bpf_bank.Reset();
+    macro_bpf_return_bank.Reset(macro_bpf_bank.current_hz);
     clean_alignment.Reset();
     plain_alignment.Reset();
     rat_oversampling.Reset();
