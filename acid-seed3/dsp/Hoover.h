@@ -1,5 +1,6 @@
 #pragma once
 #include "Blocks.h"
+#include "MachineRat.h"
 #include "../../include/SoftSynthProtocol.h"
 namespace synth {
 struct Hoover {
@@ -11,6 +12,12 @@ struct Hoover {
     float pitchBottom=-12,pitchSpan=18;
     unsigned write=0,control=0,period=4;int note=-1;bool slide=false;
     TLEnvelope amp,pitch;SVF core,decimator,body,band[2];DC dc[2];
+    // Optional RAT on the voice itself, ahead of the chorus. After the
+    // chorus it clips the sum of the six moving copies flat, and the
+    // swell and beating between them, which is the Hoover, is gone.
+    MachineRat rat;float ratAmount=0.f;
+    static constexpr float RAT_TRIM=.45f; // the voice peaks at 0.6 to 0.9 here
+    static constexpr float RAT_FLOOR=.40f;
     Hoover(){
         for(unsigned i=0;i<6;++i)p[i]=target[i]=softsynth::HOOVER_DEFAULTS[i]/127.f;
         decimator.Tune(15000,.707f,SR*2);body.Tune(700,.707f,SR*2);
@@ -92,6 +99,7 @@ struct Hoover {
             x=(1-p[5]*p[5])*x+p[5]*p[5]*Sat(x*(1+3*p[5]))*.65f;
             out=decimator.Process(x)*ampValue;
         }
+        out=rat.Process(out,ratAmount,RAT_TRIM,RAT_FLOOR);
         delay[write]=out;
         float wet[2]={};float extra=p[2]*p[2],norm=1+2*extra;
         for(unsigned i=0;i<6;++i){tap[i]+=tapIncrement[i];wet[i/3]+=Read(fmaxf(4.f,tap[i]))*(i%3==0?1.f:extra)/norm;}

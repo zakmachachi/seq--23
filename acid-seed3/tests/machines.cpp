@@ -15,6 +15,11 @@
 //      under the 0.9 ceiling.
 //   5. Changing a channel's machine releases the note it held on the old
 //      one; two channels on one machine share its voice.
+//   6. The RAT on the Hoover and the Screech starts from the clean voice:
+//      the bottom of the knob changes almost nothing, and no setting
+//      flattens the voice to a third of its peak or adds more than 5 dB.
+//   7. Erosion (CC85) works on both, is an exact bypass at zero, and
+//      returns to that bypass when turned back down.
 //
 //   c++ -O2 -std=c++14 tests/machines.cpp vendor/open303/*.cpp -o /tmp/machines && /tmp/machines
 #include "../dsp/Engine.h"
@@ -207,5 +212,67 @@ int main(){
         delete e;
         puts("PASS: changing a channel's machine releases its note; channels on one machine share the voice; Stop silences all");
     }
+
+    // One machine alone on MIDI 13: notes for three seconds, the last two kept.
+    auto Solo=[](bool screech,uint8_t rat,uint8_t erosion,Engine** keep=nullptr){
+        Engine* e=Fresh();
+        Cc(*e,HOOVER,119,screech?64:127);Cc(*e,HOOVER,86,64);Cc(*e,HOOVER,81,rat);Cc(*e,HOOVER,85,erosion);
+        std::vector<float> x;
+        for(int n=0;n<6;++n){On(*e,HOOVER,57,110);Render(*e,21600,x);Off(*e,HOOVER,57);Render(*e,2400,x);}
+        if(keep)*keep=e;else delete e;
+        return std::vector<float>(x.begin()+48000,x.end());
+    };
+
+    // ---- 6. RAT on the Hoover and the Screech ----
+    for(int screech=0;screech<2;++screech){
+        const char* name=screech?"screech":"hoover";
+        const std::vector<float> dry=Solo(screech,0,0);
+        const double dryRms=Rms(dry,0,dry.size());const float dryPeak=Peak(dry,0,dry.size());
+        printf("  %s RAT: clean rms %.3f peak %.3f;",name,dryRms,dryPeak);
+        for(uint8_t amount:{1,4,8,16,32,64,127}){
+            const std::vector<float> wet=Solo(screech,amount,0);
+            const double change=Db(Rms(wet,0,wet.size())/dryRms);const float peak=Peak(wet,0,wet.size());
+            printf(" %u: %+.1f dB peak %.3f;",amount,change,peak);
+            if(amount<=8){
+                // The bottom of the knob: still the clean voice, to within half a dB.
+                assert(fabs(change)<.5&&peak>.9f*dryPeak&&peak<1.1f*dryPeak);
+            }
+            assert(change>-3.&&change<5.);   // the knob is not a volume control
+            assert(peak>.5f*dryPeak);        // never flattened to a third of the clean peak
+            assert(peak<1.5f*dryPeak);
+            if(amount>=32){                  // and it does distort
+                double difference=0;for(size_t i=0;i<dry.size();++i)difference+=double(wet[i]-dry[i])*(wet[i]-dry[i]);
+                assert(sqrt(difference/dry.size())>.2*dryRms);
+            }
+        }
+        printf("\n");
+    }
+    puts("PASS: the RAT fades in from the clean Hoover and Screech and holds their level");
+
+    // ---- 7. Erosion ----
+    for(int screech=0;screech<2;++screech){
+        const std::vector<float> dry=Solo(screech,0,0);
+        const double dryRms=Rms(dry,0,dry.size());
+        for(uint8_t amount:{40,127}){
+            Engine* e=nullptr;
+            const std::vector<float> wet=Solo(screech,0,amount,&e);
+            double difference=0;for(size_t i=0;i<dry.size();++i)difference+=double(wet[i]-dry[i])*(wet[i]-dry[i]);
+            const double changed=Db(sqrt(difference/dry.size())/dryRms);
+            printf("  %s erosion %u: differs from clean by %.1f dB re the clean level, level %+.1f dB\n",
+                   screech?"screech":"hoover",amount,changed,Db(Rms(wet,0,wet.size())/dryRms));
+            assert(changed>(amount==127?-6.:-30.));
+            assert(e->fx.ErosionRunning());
+            // Back to zero: fades out and returns to the exact bypass.
+            Cc(*e,HOOVER,85,0);std::vector<float> rest;Render(*e,48000,rest);
+            assert(!e->fx.ErosionRunning()&&e->fx.erosionAmount==0.f);
+            delete e;
+        }
+    }
+    {
+        static synth::Open303Fx fx; // exact bypass at zero: the stage is not executed
+        for(float v:{.25f,-.7f,1e-3f})assert(fx.Process(v,1000.f)==v);
+        assert(!fx.ErosionRunning()&&fx.erosionWrite==0);
+    }
+    puts("PASS: erosion changes the Hoover and the Screech, and is an exact bypass at zero");
     return 0;
 }

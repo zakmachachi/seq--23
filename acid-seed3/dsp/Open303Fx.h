@@ -45,8 +45,9 @@ struct PeakCeiling {
     }
 };
 
-// Optional, explicitly bypassable post-Open303 stages only: bar-synced dual
-// band-pass, shared RAT model, tempo-synced delay, then a 24 dB/oct high-pass.
+// Optional, explicitly bypassable post-voice stages only: bar-synced dual
+// band-pass, shared RAT model, tempo-synced delay, erosion, then a
+// 24 dB/oct high-pass.
 struct Open303Fx {
     static constexpr unsigned DELAY_SIZE=65536;
     float delay[DELAY_SIZE]={};
@@ -70,6 +71,15 @@ struct Open303Fx {
     float bpfUpHz=440.f,bpfDownHz=440.f,bpfPhase=0.f;
     int bpfFade=0;
     uint8_t bpfPeriod=0;
+
+    // Erosion (CC85), as the pre-Open303 chain had it: a short delay line
+    // read at a moving distance of up to 63 samples. The distance follows a
+    // sine at four times the played note; turning the amount up replaces
+    // that sine with noise and brings in more of the eroded signal.
+    float erosion[128]={};
+    float erosionTarget=0.f,erosionAmount=0.f,erosionPhase=0.f;
+    unsigned erosionWrite=0;
+    uint32_t erosionRng=0x48a71f29;
 
     // 24 dB/oct Butterworth high-pass: two cascaded 2-pole sections.
     Open303Svf hpf1,hpf2;
@@ -109,6 +119,36 @@ struct Open303Fx {
             // Engaging from bypass: start clean at the requested cutoff.
             hpf1.Reset();hpf2.Reset();hpfCutoff=hpfCutoffTarget;TuneHpf();
         }
+    }
+    void SetErosionAmount(uint8_t value){erosionTarget=value/127.f;}
+    bool ErosionRunning()const{return erosionTarget>0.f||erosionAmount>0.f;}
+    float ProcessErosion(float y,float trackingHz){
+        if(!ErosionRunning())return y; // exact bypass, stage not executed
+        erosionAmount+=.0007f*(erosionTarget-erosionAmount);
+        if(erosionTarget<=0.f&&erosionAmount<1e-4f){
+            // Faded out (the mix below is under 3e-8 here): back to bypass.
+            erosionAmount=erosionPhase=0.f;erosionWrite=0;
+            for(float& v:erosion)v=0.f;
+            return y;
+        }
+        const float x=erosionAmount;
+        erosionRng^=erosionRng<<13;erosionRng^=erosionRng>>17;erosionRng^=erosionRng<<5;
+        const float noise=float(erosionRng>>8)*(2.f/16777215.f)-1.f;
+        const float tracked=trackingHz*4.f;
+        erosionPhase+=(tracked<90.f?90.f:tracked>9000.f?9000.f:tracked)*(1.f/48000.f);
+        if(erosionPhase>=1.f)erosionPhase-=1.f;
+        // Sine of the phase as two parabolas (within 0.06 of sinf: it only
+        // steers the read distance, and costs a tenth of the libm call).
+        const float half=erosionPhase<.5f?erosionPhase:erosionPhase-.5f;
+        const float arch=16.f*half*(.5f-half);
+        const float modulation=(1.f-x)*(erosionPhase<.5f?arch:-arch)+x*noise;
+        const float d=1.f+62.f*x*x*(.5f+.5f*modulation);
+        erosion[erosionWrite]=y;
+        const int whole=int(d);const float frac=d-float(whole);
+        const unsigned i=(erosionWrite+128u-unsigned(whole))&127u,j=(i+127u)&127u;
+        const float crushed=erosion[i]+(erosion[j]-erosion[i])*frac;
+        erosionWrite=(erosionWrite+1u)&127u;
+        return y+(crushed-y)*(x*x*(3.f-2.f*x));
     }
     void SetBpfDepth(uint8_t value){bpfDepthTarget=value/127.f;}
     void SetBpfPeriod(uint8_t value){bpfPeriod=value>=8?8:value>=4?4:value>=2?2:value?1:0;}
@@ -182,11 +222,15 @@ struct Open303Fx {
         return y;
     }
 
-    float Process(float input,float midiClockPeriodSamples,float barTicks=0.f,float trackingHz=110.f){
+    // afterDrive joins behind the band-pass and the RAT: the Hoover and the
+    // Screech, which each have the RAT to themselves (see MachineRat.h).
+    float Process(float input,float midiClockPeriodSamples,float barTicks=0.f,float trackingHz=110.f,
+                  float afterDrive=0.f){
         if((controlCounter++&15u)==0)Control(barTicks,trackingHz);
         float y=ProcessBpf(input);
         if(distortionModel==2&&ratAmount>0.f)
             y=rat.Process(y,ratAmount,48000.f);
+        if(afterDrive!=0.f)y+=afterDrive;
 
         if(delayAmount>0.f){
             static const float quarterNotes[7]={.25f,.5f,1.f,1.5f,2.f,3.f,4.f};
@@ -202,6 +246,7 @@ struct Open303Fx {
             y+=echo*(.55f*delayAmount);
         }
 
+        y=ProcessErosion(y,trackingHz);
         // Last in the chain so nothing after it regenerates bass.
         y=ProcessHpf(y);
         return isfinite(y)?y:0.f;

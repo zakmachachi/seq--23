@@ -35,6 +35,11 @@ struct Engine {
     // the Screech is 4 dB under its old level, which was 6 dB above both.
     static constexpr float HOOVER_GAIN=6.25f;
     static constexpr float SCREECH_GAIN=4.f;
+    // Each of the two has the RAT to itself, levelled for it (MachineRat.h),
+    // and joins the acid behind the acid's band-pass and RAT.
+    MachineRat screechRat;
+    static constexpr float SCREECH_RAT_TRIM=.6f; // the Screech peaks at 0.4 to 0.54
+    static constexpr float SCREECH_RAT_FLOOR=.25f;
     uint8_t status=0, data=0, count=0;
     uint32_t samples=0;
     uint32_t lastClockSample=0;
@@ -129,6 +134,7 @@ struct Engine {
             else if(data==81) fx.SetRatAmount(b);
             else if(data==82) fx.SetHpfAmount(b);
             else if(data==83) fx.SetDelayAmount(b);
+            else if(data==85) fx.SetErosionAmount(b);
             else if(data==softsynth::DIST_MODEL) fx.SetDistortionModel(b);
             else if(data==softsynth::ACID_DELAY_RATE) fx.delayRate=b;
             else if(data==120||data==123) Panic();
@@ -144,17 +150,21 @@ struct Engine {
         constexpr float OUTPUT_HEADROOM=0.16f;
         float y=acid.Tick();
         float trackingHz=acid.OscillatorHz();
+        float othersOut=0.f;
         bool others=false;
+        const float machineRat=fx.distortionModel==2?fx.ratAmount:0.f;
         if(HooverRunning()){
             float l=0.f,r=0.f;
+            // The Hoover takes the RAT inside its voice, ahead of its chorus.
+            hoover.ratAmount=machineRat;
             hoover.Tick(clock,samples,l,r);
-            y+=.5f*(l+r)*HOOVER_GAIN;
+            othersOut=.5f*(l+r)*HOOVER_GAIN;
             if(hoover.amp.stage==5)++hooverQuiet;else hooverQuiet=0;
             if(lastMachine==1)trackingHz=hoover.frequency;
             others=true;
         }
         if(ScreechRunning()){
-            y+=screech.Tick()*SCREECH_GAIN;
+            othersOut+=screechRat.Process(screech.Tick(),machineRat,SCREECH_RAT_TRIM,SCREECH_RAT_FLOOR)*SCREECH_GAIN;
             if(lastMachine==2)trackingHz=screech.frequency;
             others=true;
         }
@@ -163,7 +173,7 @@ struct Engine {
         const bool clockFresh=haveMidiClock&&clockAge<staleSamples;
         const float clockPeriod=clockFresh?midiClockPeriodSamples:1000.f;
         AdvanceBar(staleSamples);
-        y=fx.Process(y,clockPeriod,BarTicks(),trackingHz)*OUTPUT_HEADROOM;
+        y=fx.Process(y,clockPeriod,BarTicks(),trackingHz,othersOut)*OUTPUT_HEADROOM;
         // The band-pass boosts resonant peaks up to ~4.6x, and the Hoover
         // and Screech add to the acid; keep the DAC below full scale.
         // Untouched (and exact) once those and the ceiling's release end.
