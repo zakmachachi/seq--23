@@ -546,10 +546,10 @@ void SimpleSequencer::syncAudioMachine(uint8_t ch){
 
 void SimpleSequencer::cycleAudioMachine(uint8_t ch){
   if(ch>=NUM_CHANNELS||ch==3)return;
-  // The Acid Seed build is Open303-only. Keep its choice as a simple
-  // NONE/ACID toggle; non-Kick patterns can use it independently of the
+  // NONE -> ACID -> HOOVER -> SCREECH -> NONE. The Acid Seed plays all
+  // three again; non-Kick patterns can use them independently of the
   // trigger generator selected on this row.
-  uint8_t next=audioMachine[ch]==AM_NONE?AM_ACID:AM_NONE;
+  uint8_t next=(audioMachine[ch]+1)%AM_COUNT;
   if(audioMachine[ch]==AM_NONE&&next!=AM_NONE&&!assignSynthMidiChannel(ch))return;
   uint32_t primask;
   __asm__ volatile ("mrs %0, primask" : "=r" (primask) :: "memory");

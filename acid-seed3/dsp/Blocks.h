@@ -15,7 +15,11 @@ inline float Blep(float p,float dt){
 }
 struct SVF {
     float g=.1f,k=1.f,a=1.f,s1=0,s2=0;
-    void Tune(float hz,float q,float sr=SR){g=tanf(PI*Clamp(hz,25.f,sr*.2f)/sr);k=1.f/Clamp(q,.5f,4.f);a=1.f/(1.f+g*(g+k));}
+    // tan(x) as a continued fraction (as Open303Svf does): the argument
+    // never exceeds 0.2*pi here, where its relative error is below 2e-6.
+    // libm's tanf would add 3.8 KB to a 128 KB image.
+    static float Tan(float x){const float x2=x*x;return x*(105.f-10.f*x2)/(105.f-45.f*x2+x2*x2);}
+    void Tune(float hz,float q,float sr=SR){g=Tan(PI*Clamp(hz,25.f,sr*.2f)/sr);k=1.f/Clamp(q,.5f,4.f);a=1.f/(1.f+g*(g+k));}
     float Process(float x,bool band=false){float v1=a*(s1+g*(x-s2)),v2=s2+g*v1;s1=2*v1-s1;s2=2*v2-s2;return band?k*v1:v2;}
 };
 struct DC {

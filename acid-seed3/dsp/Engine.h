@@ -1,15 +1,40 @@
 #pragma once
 #include "Open303Acid.h"
 #include "Open303Fx.h"
+#include "Hoover.h"
+#include "Screech.h"
 #include "../../include/SoftSynthProtocol.h"
 
 namespace synth {
-// Minimal Acid firmware path: MIDI parser -> one Open303 voice -> DAC.
-// The three established synth channels share the monophonic instrument.
+// Acid firmware path: MIDI parser -> voices -> shared effects -> DAC.
+//
+// Three machines, one voice each: the Open303 acid, the Hoover and the
+// Screech. Each of the three synth channels plays the machine its last
+// CC119 chose (0 Acid, 64 Screech, 127 Hoover; Acid until told otherwise),
+// so rows on different channels can sound different machines at once, and
+// rows that choose the same machine share its one voice. The machines are
+// summed into the shared effects. A machine nobody plays is not run, and
+// with only the acid in use the output is the acid path alone, unchanged.
 struct Engine {
     Open303Acid acid;
+    Hoover hoover;
+    Screech screech;
     Open303Fx fx;
     PeakCeiling ceiling;
+    Clock clock;                     // MIDI bar phase for the Hoover's motion
+    uint8_t machine[softsynth::CHANNEL_COUNT]={}; // 0 Acid, 1 Hoover, 2 Screech
+    uint8_t lastMachine=0;           // whose pitch the band-pass follows
+    // The Hoover's chorus line is 4096 samples: once its envelope has been
+    // closed for two line lengths everything in it is silent.
+    static constexpr uint32_t HOOVER_TAIL=8192;
+    uint32_t hooverQuiet=HOOVER_TAIL;
+    // The effects were levelled for the Open303, whose output is scaled by
+    // OUTPUT_HEADROOM (0.16) after them, so the other two machines are
+    // raised going in. The Hoover comes out at the level it was designed
+    // for (x1 overall), which sits with an accented, resonant acid line;
+    // the Screech is 4 dB under its old level, which was 6 dB above both.
+    static constexpr float HOOVER_GAIN=6.25f;
+    static constexpr float SCREECH_GAIN=4.f;
     uint8_t status=0, data=0, count=0;
     uint32_t samples=0;
     uint32_t lastClockSample=0;
@@ -27,10 +52,22 @@ struct Engine {
     bool barStartPending=false,barStopped=false,barClockSeen=false;
 
     void Init(){ Open303Acid::InitVoice(); acid.Activate(); }
-    void Panic(){ acid.Panic(); }
+    void Panic(){ acid.Panic(); hoover.Panic(); screech.Panic(); }
+    bool HooverRunning()const{return hooverQuiet<HOOVER_TAIL;}
+    bool ScreechRunning()const{return screech.shot[0].active||screech.shot[1].active;}
+    void SetMachine(uint8_t index,uint8_t value){
+        const uint8_t next=value==64?2:value>=64?1:0;
+        if(next==machine[index])return;
+        // Release whatever this channel was holding on its old machine.
+        if(machine[index]==2)screech.Panic();
+        else if(machine[index]==1)hoover.Panic();
+        else acid.Panic();
+        machine[index]=next;
+    }
     void Discontinuity(){ status=count=0; Panic(); }
 
     void Midi(uint8_t b){
+        if(b>=0xf8)clock.Realtime(b,samples);
         if(b==0xf8){
             if(haveMidiClock){
                 const uint32_t delta=samples-lastClockSample;
@@ -64,15 +101,29 @@ struct Engine {
         if(count++==0){ data=b; return; }
         count=0;
         const uint8_t channel=status&0x0f;
-        if(softsynth::VoiceIndex(channel)<0) return;
+        const int8_t index=softsynth::VoiceIndex(channel);
+        if(index<0) return;
+        const uint8_t which=machine[index];
         if(type==0x90 && b){
-            acid.NoteOn(data,b);
+            lastMachine=which;
+            if(which==2)screech.On(data,b);
+            else if(which==1){hoover.On(data,b);hooverQuiet=0;}
+            else acid.NoteOn(data,b);
         }else if(type==0x80 || type==0x90){
-            acid.NoteOff(data);
+            if(which==2)screech.Off(data);
+            else if(which==1)hoover.Off(data);
+            else acid.NoteOff(data);
         }else if(type==0xb0){
-            // Keep the established Acid CC map; effect and machine-selection
-            // messages are ignored; the optional post-voice stages are explicit.
-            if(data>=20&&data<=30) acid.SetCC(data,b);
+            // The established CC maps: 20..30 Acid, 70..78 Hoover, 90..97
+            // Screech. CC29 (slide into the next note) goes to the machine
+            // this channel plays. Other messages are ignored; the optional
+            // post-voice stages are explicit.
+            if(data==softsynth::ENGINE) SetMachine(uint8_t(index),b);
+            else if(data==softsynth::SLIDE&&which==1) hoover.CC(data,b);
+            else if(data==softsynth::SLIDE&&which==2) {}
+            else if(data>=20&&data<=30) acid.SetCC(data,b);
+            else if(data>=70&&data<=78) hoover.CC(data,b);
+            else if(data>=90&&data<=97) screech.CC(data,b);
             else if(data==softsynth::FX_BASE) fx.SetBpfDepth(b);
             else if(data==softsynth::ACID_BPF_PERIOD) fx.SetBpfPeriod(b);
             else if(data==81) fx.SetRatAmount(b);
@@ -92,15 +143,31 @@ struct Engine {
         // post-voice limiter or compressor flattening its transients.
         constexpr float OUTPUT_HEADROOM=0.16f;
         float y=acid.Tick();
+        float trackingHz=acid.OscillatorHz();
+        bool others=false;
+        if(HooverRunning()){
+            float l=0.f,r=0.f;
+            hoover.Tick(clock,samples,l,r);
+            y+=.5f*(l+r)*HOOVER_GAIN;
+            if(hoover.amp.stage==5)++hooverQuiet;else hooverQuiet=0;
+            if(lastMachine==1)trackingHz=hoover.frequency;
+            others=true;
+        }
+        if(ScreechRunning()){
+            y+=screech.Tick()*SCREECH_GAIN;
+            if(lastMachine==2)trackingHz=screech.frequency;
+            others=true;
+        }
         const uint32_t staleSamples=uint32_t(midiClockPeriodSamples*48.f);
         const uint32_t clockAge=samples-lastClockSample;
         const bool clockFresh=haveMidiClock&&clockAge<staleSamples;
         const float clockPeriod=clockFresh?midiClockPeriodSamples:1000.f;
         AdvanceBar(staleSamples);
-        y=fx.Process(y,clockPeriod,BarTicks(),acid.OscillatorHz())*OUTPUT_HEADROOM;
-        // The band-pass boosts resonant peaks up to ~4.6x; keep the DAC below
-        // full scale. Untouched (and exact) once the stage and its release end.
-        if(fx.BpfRunning()||ceiling.gain<1.f)y=ceiling.Process(y);
+        y=fx.Process(y,clockPeriod,BarTicks(),trackingHz)*OUTPUT_HEADROOM;
+        // The band-pass boosts resonant peaks up to ~4.6x, and the Hoover
+        // and Screech add to the acid; keep the DAC below full scale.
+        // Untouched (and exact) once those and the ceiling's release end.
+        if(fx.BpfRunning()||others||ceiling.gain<1.f)y=ceiling.Process(y);
         return isfinite(y)?y:0.f;
     }
     void AdvanceBar(uint32_t staleSamples){
