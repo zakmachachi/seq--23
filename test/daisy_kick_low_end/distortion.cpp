@@ -249,17 +249,25 @@ int main(int argc, char** argv)
         {"ext 5.3k", "rat 64", -72, "RAT half drive (before -38)"},
         {"ext 1.9k", "rat 127", -70, "RAT full drive (before -36)"},
         {"kick46 square", "rat 127", -76, "RAT full drive on a square kick (before -46)"},
-        // Tube's return was raised 8 dB (TUBE_OUTPUT_GAIN 0.20 -> 0.50) so
-        // it is as loud as the other models; its products rise with it by
-        // the same 8 dB against the unchanged clean kick underneath.
-        {"ext 5.3k", "tube 127", -60, "Tube full drive, return +8 dB (was -71 at the old return level; before 4x + ADAA -63)"},
-        {"kick46 square", "tube 127", -74, "Tube full drive on a square kick, return +8 dB (was -83.5)"},
-        // Mackie at full is 100 % distorted. The old -68 was measured
-        // against the +33 dB EQ'd clean copy that used to sit beside the
-        // distorted tone (35 %); against the distorted tone alone the same
-        // products read -47. A 1.9 kHz sine with three bands stacked on it
-        // is not a kick: the kick rows stay below -85.
-        {"ext 1.9k", "bpf max + mackie 127", -46, "3 BPF bands on the tone into Mackie, no clean copy (before -26)"},
+        // Tube. Its return used to be a quiet layer (gain 0.20) on top of
+        // the full clean kick; it is now mixed like the other two models,
+        // 0.625 of it against half the clean kick: 16 dB more return per
+        // unit of clean signal. Its products rise by those 16 dB against
+        // f0 (kick46 square: -83.5 -> -67.7) and are unchanged against the
+        // Tube's own output. With three EQ bands stacked on a steady tone
+        // the stage is driven 30 dB harder still, and the reference no
+        // longer contains the EQ'd tone.
+        {"ext 5.3k", "tube 127", -55, "Tube full drive, return level with the other models (was -71 as a quiet layer; before 4x + ADAA -63)"},
+        {"ext 5.3k", "bpf max + tube 127", -47, "3 BPF bands on the tone into Tube"},
+        {"ext 1.9k", "bpf max + tube 127", -53, "3 BPF bands on the tone into Tube"},
+        {"kick46 square", "tube 127", -66, "Tube full drive on a square kick (was -83.5 as a quiet layer)"},
+        {"bass41 sine", "bpf max + tube 127", -75, "3 BPF bands on a sustained note into Tube"},
+        // Mackie. The old -68 was measured against a +33 dB EQ'd clean copy
+        // that used to sit beside the distorted tone (35 %). The clean
+        // layer is now the tone without EQ, at half level, and the same
+        // products read -52.6 against it. A 1.9 kHz sine with three bands
+        // stacked on it is not a kick: the kick rows stay below -85.
+        {"ext 1.9k", "bpf max + mackie 127", -51, "3 BPF bands on the tone into Mackie (before -26)"},
         {"ext 5.3k", "bpf max + mackie 127", -75, "3 BPF bands on the tone into Mackie (before -61)"},
     };
     for(const Row& row : rows)

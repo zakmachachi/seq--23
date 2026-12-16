@@ -21,6 +21,10 @@ trap 'rm -rf "$work"' EXIT
   -I "$root/daisy-kick/host/stubs" "$here/distortion.cpp" -o "$work/distortion"
 "$work/distortion" > "$work/distortion.txt" || { cat "$work/distortion.txt"; exit 1; }
 tail -1 "$work/distortion.txt"
+"${CXX:-c++}" -std=c++17 -O2 -w \
+  -I "$root/daisy-kick/host/stubs" "$here/layering.cpp" -o "$work/layering"
+"$work/layering" > "$work/layering.txt" || { cat "$work/layering.txt"; exit 1; }
+tail -1 "$work/layering.txt"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/reliability.cpp" -o "$work/reliability"
 "$work/reliability"

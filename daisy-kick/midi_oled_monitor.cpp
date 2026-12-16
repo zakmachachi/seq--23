@@ -1867,6 +1867,21 @@ struct Biquad
         a1 = -2.0f * c / a0;
         a2 = (1.0f - alpha) / a0;
     }
+
+
+    void SetAllpass(float frequency,
+                    float q)
+    {
+        float w0 = TWO_PI * frequency / SAMPLE_RATE;
+        float alpha = sinf(w0) / (2.0f * q);
+        float a0 = 1.0f + alpha;
+
+        b0 = (1.0f - alpha) / a0;
+        b1 = -2.0f * cosf(w0) / a0;
+        b2 = 1.0f;
+        a1 = b1;
+        a2 = b0;
+    }
 };
 
 // First-order, smoothed HPF for the temporary kick gestures. Cutoff and wet
@@ -4615,6 +4630,9 @@ struct CharacterAlignment
     float Process(float x){float y=history[pos];history[pos]=x;if(++pos==delay)pos=0;return y;}
 };
 static CharacterAlignment clean_alignment;
+// The clean kick (no EQ, no distortion) that is mixed back in behind the
+// distortion, delayed by the same 48 samples as the distorted path.
+static CharacterAlignment plain_alignment;
 // The RAT's own 4x interpolator/decimator (zero-initialised, so it stays in
 // .bss: inside MacroCharacterProcessor it would be stored in FLASH).
 static MackieOversampling rat_oversampling;
@@ -5028,9 +5046,11 @@ static constexpr float TUBE_BLOCKING_RECOVER_A = 0.0000868f; /* ~60 ms at the 4x
  * at amount 0.3) while +1 adds to it like the old Tube did (0.70 -> 0.83 ->
  * 0.96 at 0.3/0.8, old engine 0.81 -> 0.86 -> 0.94).
  */
-// Was 0.20 to leave headroom under the old output clipper. Under the peak
-// limiter that left the Tube 7-11 dB weaker than the Mackie at full amount.
-static constexpr float TUBE_OUTPUT_GAIN = 0.50f;
+// Sets the Tube's return to the level of the Mackie's and RAT's distorted
+// kick (within 1.5 dB rms at full amount). The return carries only what the
+// stage adds, with the fundamental notched out, so it needs more gain than
+// they do to weigh the same in the layered kick.
+static constexpr float TUBE_OUTPUT_GAIN = 1.25f;
 
 
 struct MacroTubeProcessor
@@ -5251,11 +5271,45 @@ struct MacroTubeProcessor
 
 struct MacroCharacterProcessor
 {
-    // 1.0: at full amount Mackie and RAT are in strict series, EQ ->
-    // distortion, with no clean copy of the kick beside them. A clean copy
-    // carries the EQ's boost around the distortion, and the two are then
-    // heard apart: EQ on the strike, distortion on the tail.
-    static constexpr float MAX_PARALLEL_BLEND = 1.0f;
+    /* Every model is wired the same way:
+     *
+     *   kick --> EQ ("BPF") --> distortion --> high-pass 100 Hz --+--> out
+     *     |                                                       |
+     *     +---------- clean kick x CLEAN_KICK_LEVEL --------------+
+     *
+     * The distortion takes the whole EQ'd kick. Its output loses everything
+     * below 100 Hz, and the kick as the voice made it (no EQ, no distortion)
+     * supplies the sub and the strike instead. The model's amount fades
+     * from the EQ'd kick alone (0) to this layered kick (full).
+     *
+     * The high-pass is two Butterworth sections in series (24 dB/octave,
+     * Linkwitz-Riley), and the clean side passes a second-order all-pass
+     * at the same corner. That all-pass has exactly the high-pass's phase,
+     * so the two layers are in phase at every frequency and add; without
+     * it they are in antiphase at 100 Hz and cancel while the pitch sweep
+     * passes the corner, or for good on a kick tuned there. One 12 dB
+     * section needs no all-pass but leaves the distorted fundamental of a
+     * 65 Hz kick only 8 dB down and 120 degrees off the clean one.
+     *
+     * The all-pass is on the whole clean side (EQ'd kick and clean kick)
+     * while a model is in use, and fades in over 10 ms when the amount
+     * leaves zero; at zero nothing here runs.
+     *
+     * Levels: with both at 0.50 and a model at full amount, a 65 Hz kick
+     * at the default decay peaks within 1 dB of the kick with no model
+     * (up to +3 dB on a held tail), and its fundamental sits 4.5 to 6 dB
+     * under that kick's. */
+    static constexpr float RETURN_HIGHPASS_HZ = 100.0f;
+    static constexpr float CLEAN_KICK_LEVEL = 0.50f;
+    static constexpr float DISTORTED_KICK_LEVEL = 0.50f;
+    Biquad return_highpass_a, return_highpass_b, clean_allpass;
+    float layer_phase = 0.0f;   // 0 = dry untouched, 1 = dry through the all-pass
+    bool layer_idle = true;
+    void ResetLayer()
+    {
+        return_highpass_a.Reset(); return_highpass_b.Reset();
+        clean_allpass.Reset(); layer_phase = 0.0f; layer_idle = true;
+    }
     MacroMackieProcessor mackie;
     MacroTubeProcessor tube;
     RatDistortion rat;
@@ -5335,6 +5389,10 @@ struct MacroCharacterProcessor
         transition_gain = 1.0f;
         character_switch_pending = false;
         character_switch_target_model = active_model;
+        return_highpass_a.SetHighpass(RETURN_HIGHPASS_HZ, 0.70710678f);
+        return_highpass_b.SetHighpass(RETURN_HIGHPASS_HZ, 0.70710678f);
+        clean_allpass.SetAllpass(RETURN_HIGHPASS_HZ, 0.70710678f);
+        ResetLayer();
     }
 
     void Trigger()
@@ -5367,13 +5425,14 @@ struct MacroCharacterProcessor
         {
             float target = character_shed_active ? 0.0f : Clamp01Added(macro_tube_amount);
             tube_amount_smoothed = SmoothAmount(tube_amount_smoothed, target);
-            // Restored v1.4.0 / a775d46 Tube: an ADDITIVE dirty lane. The
-            // amount raises the drive (up to 6x) and the return level; the
-            // return then loses DC and the kick fundamental, as before.
+            // The v1.4.0 / a775d46 Tube stage. The amount raises the drive
+            // (up to 6x); the return then loses DC and the kick fundamental.
+            // Its level follows the amount in ProcessWet, like the other
+            // two models.
             const float amount = tube_amount_smoothed <= CHARACTER_HEAVY_PROCESS_EPSILON
                 ? 0.0f : tube_amount_smoothed;
             const float drive = 1.0f + amount * CHARACTER_AMOUNT_DRIVE_RANGE;
-            float wet = tube.Process(input * drive, amount) * amount;
+            float wet = tube.Process(input * drive, amount);
             wet = HighPassFixedPole(wet, CHARACTER_RETURN_DC_POLE_A, tube_return_dc_state);
             wet = tube_fundamental_notch.Process(wet);
             float post = DIRTY_POST_GAIN_DRY + (DIRTY_POST_GAIN_WET - DIRTY_POST_GAIN_DRY) * amount;
@@ -5439,23 +5498,34 @@ struct MacroCharacterProcessor
         return wet;
     }
 
-    float ProcessWet(float dry_input, float character_input)
+    // plain_input: the clean kick. dry_input: the EQ'd kick. Both delayed 48
+    // samples to match the distortion. character_input: the EQ'd kick,
+    // undelayed, into the distortion.
+    float ProcessWet(float plain_input, float dry_input, float character_input)
     {
         ConsumeSwitchRequest();
-        float colored = ProcessSelectedWet(character_input);
-        float selected;
-        if(active_model==1)
+        const float distorted = ProcessSelectedWet(character_input);
+        const float amount = active_model==1 ? tube_amount_smoothed
+                           : active_model==2 ? rat_amount_smoothed
+                           : mackie_amount_smoothed;
+        float selected = dry_input;
+        const bool engaged = amount > CHARACTER_HEAVY_PROCESS_EPSILON;
+        if(engaged || layer_phase > 0.0f)
         {
-            // Old Tube: the dirty return is added to the full dry kick.
-            selected = dry_input + colored;
+            layer_idle = false;
+            constexpr float phase_step = 1.0f / (SAMPLE_RATE * 0.010f);
+            layer_phase = engaged ? fminf(1.0f, layer_phase + phase_step)
+                                  : fmaxf(0.0f, layer_phase - phase_step);
+            const float clean = dry_input +
+                (plain_input * CLEAN_KICK_LEVEL - dry_input) * amount;
+            const float turned = clean_allpass.Process(clean);
+            const float high = return_highpass_b.Process(
+                return_highpass_a.Process(distorted));
+            selected = clean + (turned - clean) * layer_phase +
+                       high * (DISTORTED_KICK_LEVEL * amount);
         }
-        else
-        {
-            /* The amount crossfades from the EQ'd kick to the distorted one. */
-            float amount=active_model==2?rat_amount_smoothed:mackie_amount_smoothed;
-            float blend = amount * MAX_PARALLEL_BLEND;
-            selected = dry_input + (colored - dry_input) * blend;
-        }
+        else if(!layer_idle)
+            ResetLayer();
         constexpr float transition_step = 1.0f / (SAMPLE_RATE * 0.010f);
 
         if(switch_state == SwitchState::FADE_TO_ZERO)
@@ -5491,7 +5561,7 @@ struct MacroCharacterProcessor
         return AudioValueSafe(output) ? output : dry_input;
     }
 
-    float ProcessWet(float input) { return ProcessWet(input, input); }
+    float ProcessWet(float input) { return ProcessWet(input, input, input); }
 };
 
 static MacroCharacterProcessor macro_character_processor;
@@ -8464,13 +8534,16 @@ static void AudioCallback(
 
         /* Mackie-channel order: the three-band EQ ("BPF") sits ahead of the
          * distortion and pushes its bands into it, as a desk's EQ pushes
-         * the stage after it. Mackie and RAT are in strict series at full
-         * amount (no clean copy beside them, see ProcessWet); with every
-         * model at zero the EQ is heard on the clean kick. */
+         * the stage after it. The distorted kick is high-passed at 100 Hz
+         * and the clean kick is layered back in under it (see
+         * MacroCharacterProcessor); with every model at zero the EQ is
+         * heard on the clean kick. */
         const float banded = macro_bpf_bank.Process(raw);
         PROF_END(PROF_BPF);
+        const float plain = plain_alignment.Process(raw);
         float dry = clean_alignment.Process(banded);
-        float output_sample = macro_character_processor.ProcessWet(dry, banded);
+        float output_sample =
+            macro_character_processor.ProcessWet(plain, dry, banded);
         PROF_END(PROF_CHAR);
 
         output_sample = held_fx_engine.ProcessKick(output_sample);
@@ -9188,6 +9261,7 @@ static void ResetAudioDspState()
 
     macro_bpf_bank.Reset();
     clean_alignment.Reset();
+    plain_alignment.Reset();
     rat_oversampling.Reset();
     macro_character_processor.Reset();
     kick_bus_compressor.Reset();
