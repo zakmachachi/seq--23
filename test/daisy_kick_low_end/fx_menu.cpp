@@ -13,12 +13,15 @@ static void Clock(int count){while(count--)ProcessMidiByte(0xf8);}
 int main(){
  try{firmware_main();}catch(const daisy::HostAudioStarted&){}
  for(int mask=0;mask<128;++mask){CC(92,mask);assert(fx_internal_routes==((mask&31)|((mask&16)?2:0)));}
- ProcessMidiByte(0xfa);CC(36,110);CC(38,100);CC(32,80);
+ // The first clock after Start is bar 1's downbeat (MIDI spec).
+ ProcessMidiByte(0xfa);Clock(1);CC(36,110);CC(38,100);CC(32,80);
  CC(90,64);CC(91,2); // reverb and erosion, leaving delay alone
  Clock(95);assert(param_reverb_amount>0 && erosion_amount>0 && fx_bar_reset_mask==320);
  Clock(1);assert(param_reverb_amount==0 && erosion_amount==0 && macro_fx_value_delay>0 && fx_bar_reset_mask==0);
  // Reset phase is transport Start, not a trigger or free-running audio clock.
  CC(36,127);Clock(20);CC(90,64);CC(91,0);ProcessMidiByte(0xfa);
+ assert(param_reverb_amount>0);Clock(1);assert(param_reverb_amount==0); // downbeat
+ CC(36,127);CC(90,64);
  Clock(95);assert(param_reverb_amount>0);Clock(1);assert(param_reverb_amount==0);
  // Cancellation and stopped transport: clock forwarding cannot commit a bar.
  CC(36,127);CC(90,64);CC(90,0);Clock(96);assert(param_reverb_amount>0);
