@@ -2,13 +2,13 @@
 
 This firmware is a native C++ Open303 voice, the Hoover and the Screech, and
 their MIDI receiver. The optional post-voice stages, shared by the three
-machines, are a bar-synced dual band-pass, RAT
+machines, are skitter, a bar-synced dual band-pass, RAT
 distortion, a clock-synced delay, erosion and a 24 dB/oct high-pass. All are exact
 bypasses at zero: they do not process or update their state while bypassed and
 return the input unchanged; the band-pass and high-pass fade in and out over
 20 ms and 10 ms. While the band-pass, the Hoover or the Screech runs, a peak
 ceiling holds the output at 0.9 of full scale. It does not instantiate the
-older synth effects (reverb, skitter, tube send), a compressor or a sidechain
+older synth effects (reverb, tube send), a compressor or a sidechain
 pump. Open303's wavetable data
 is in onboard SDRAM; executable code is linked to internal flash. QSPI is unused.
 
@@ -72,7 +72,13 @@ its chorus, so the swell between the chorus copies survives. Both join the
 acid behind its band-pass and RAT: the bar-LFO band-pass (CC80/CC109) acts on
 the acid only.
 
-CC26 (former external drive), CC30 and other effect controls (CC84, CC87)
+Skitter (CC87: 0 off, 1 and 2 sixteenths over 2 and 4 bars, 3 and 4 eighths)
+gates the three machines on the MIDI clock, ahead of the shared effects, so
+the delay rings on through the gaps. It needs a running clock, is one setting
+for all three machines like the other effects, and is not run while off. Its
+gate shape is worked out every 16th sample.
+
+CC26 (former external drive), CC30 and the reverb control (CC84)
 are ignored. CC108 selects delay division. Open303's own
 nonlinear ladder filter remains active at neutral drive. Its normal note
 release is 55 ms; output is sent with fixed headroom rather than compressed or
@@ -107,10 +113,11 @@ second checks the three machines: an unplayed machine changes nothing, the
 Hoover and Screech play on their channels and stop, the acid path is exact
 again afterwards, everything together stays under the ceiling, and machine
 changes release held notes, the RAT fades in from the clean Hoover and
-Screech and holds their level, and erosion works on both and bypasses
-exactly at zero. The image uses 127,956 of 131,072 bytes of flash.
+Screech and holds their level, erosion works on both and bypasses
+exactly at zero, and skitter gates all three on the clock and leaves no
+trace when off. The image uses 128,636 of 131,072 bytes of flash.
 An emulated Cortex-M7 estimates 26 % of the audio budget for the acid alone,
-about 47 % with the Hoover, and 89 % in the worst block with all three
-machines playing and every effect on (73 % on average): that case is close
+about 47 % with the Hoover, and 91 % in the worst block with all three
+machines playing and every effect and skitter on (75 % on average): that case is close
 to the limit and has not been measured on the board. Neither test can
 measure the Seed's real-time callback deadline or replace listening on hardware.

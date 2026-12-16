@@ -20,6 +20,9 @@
 //      flattens the voice to a third of its peak or adds more than 5 dB.
 //   7. Erosion (CC85) works on both, is an exact bypass at zero, and
 //      returns to that bypass when turned back down.
+//   8. Skitter (CC87) gates all three machines on the MIDI clock, does
+//      nothing without a running clock, and leaves no trace once it is
+//      switched off.
 //
 //   c++ -O2 -std=c++14 tests/machines.cpp vendor/open303/*.cpp -o /tmp/machines && /tmp/machines
 #include "../dsp/Engine.h"
@@ -274,5 +277,53 @@ int main(){
         assert(!fx.ErosionRunning()&&fx.erosionWrite==0);
     }
     puts("PASS: erosion changes the Hoover and the Screech, and is an exact bypass at zero");
+
+    // ---- 8. Skitter ----
+    // A held note on one machine, MIDI clock at 120 BPM (a tick every 1000
+    // samples). skitter: 0 never sent, 1..4 the mode, switched off at 4 s.
+    auto Skittered=[&](int which,uint8_t mode,bool clockRuns){
+        Engine* e=Fresh();
+        const uint8_t channel=which==0?ACID:HOOVER;
+        Cc(*e,channel,119,which==0?0:which==1?127:64);
+        Cc(*e,ACID,24,127);Cc(*e,ACID,23,0);                 // acid: long decay, no envelope sweep
+        if(mode)Cc(*e,channel,softsynth::SKITTER,mode);
+        if(clockRuns)e->Midi(0xfa);
+        std::vector<float> x;
+        for(unsigned tick=0;tick<288;++tick){                // 6 s
+            if(tick%48==0){if(tick)Off(*e,channel,45);On(*e,channel,45,120);}   // a new note every half bar
+            if(tick==192&&mode)Cc(*e,channel,softsynth::SKITTER,0);
+            if(clockRuns)e->Midi(0xf8);
+            Render(*e,1000,x);
+        }
+        delete e;
+        return x;
+    };
+    for(int which=0;which<3;++which){
+        const char* name=which==0?"acid":which==1?"hoover":"screech";
+        const std::vector<float> dry=Skittered(which,0,true);
+        for(uint8_t mode:{1,3}){
+            const std::vector<float> wet=Skittered(which,mode,true);
+            // 5 ms windows between 1 s and 4 s, where the clean voice is sounding
+            double lowest=1e9,highest=0;unsigned windows=0,shut=0;
+            for(size_t a=48000;a+240<=192000;a+=240){
+                const double d=Rms(dry,a,a+240);
+                if(d<.01)continue;
+                const double ratio=Rms(wet,a,a+240)/d;
+                lowest=fmin(lowest,ratio);highest=fmax(highest,ratio);++windows;if(ratio<.1)++shut;
+            }
+            printf("  %s skitter mode %u: gate from %.3f to %.3f of the clean level, shut in %u of %u windows\n",
+                   name,mode,lowest,highest,shut,windows);
+            assert(windows>100);
+            assert(lowest<.02&&highest>.9&&highest<1.05);    // it closes fully and opens fully
+            assert(shut>windows/20&&shut<windows*19/20);     // and does both for a real share of the time
+            // Switched off at 4 s: by 5 s the output is the clean session again, bit for bit.
+            assert(!memcmp(&wet[240000],&dry[240000],48000*sizeof(float)));
+        }
+        // No running clock: skitter on changes nothing at all.
+        const std::vector<float> still=Skittered(which,0,false),stillOn=Skittered(which,1,false);
+        size_t same=0;while(same<192000&&still[same]==stillOn[same])++same;
+        assert(same==192000);
+    }
+    puts("PASS: skitter gates all three machines on the clock and leaves no trace when off or unclocked");
     return 0;
 }

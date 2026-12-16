@@ -3,6 +3,7 @@
 #include "Open303Fx.h"
 #include "Hoover.h"
 #include "Screech.h"
+#include "Skitter.h"
 #include "../../include/SoftSynthProtocol.h"
 
 namespace synth {
@@ -22,6 +23,7 @@ struct Engine {
     Open303Fx fx;
     PeakCeiling ceiling;
     Clock clock;                     // MIDI bar phase for the Hoover's motion
+    Skitter skitter;                 // CC87: clock-locked gating of the voices
     uint8_t machine[softsynth::CHANNEL_COUNT]={}; // 0 Acid, 1 Hoover, 2 Screech
     uint8_t lastMachine=0;           // whose pitch the band-pass follows
     // The Hoover's chorus line is 4096 samples: once its envelope has been
@@ -135,6 +137,7 @@ struct Engine {
             else if(data==82) fx.SetHpfAmount(b);
             else if(data==83) fx.SetDelayAmount(b);
             else if(data==85) fx.SetErosionAmount(b);
+            else if(data==softsynth::SKITTER) skitter.Set(b);
             else if(data==softsynth::DIST_MODEL) fx.SetDistortionModel(b);
             else if(data==softsynth::ACID_DELAY_RATE) fx.delayRate=b;
             else if(data==120||data==123) Panic();
@@ -167,6 +170,13 @@ struct Engine {
             othersOut+=screechRat.Process(screech.Tick(),machineRat,SCREECH_RAT_TRIM,SCREECH_RAT_FLOOR)*SCREECH_GAIN;
             if(lastMachine==2)trackingHz=screech.frequency;
             others=true;
+        }
+        // Skitter (CC87): clock-locked gating of the voices, ahead of the
+        // shared effects, so the delay rings on through the gaps. Not run
+        // while it is off and faded out.
+        if(skitter.mode||skitter.wet>0.f){
+            const float gate=skitter.Process(1.f,clock,samples-1);
+            y*=gate;othersOut*=gate;
         }
         const uint32_t staleSamples=uint32_t(midiClockPeriodSamples*48.f);
         const uint32_t clockAge=samples-lastClockSample;
