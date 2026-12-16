@@ -66,8 +66,10 @@ Its Menu 1 knob 2 is now BPF MIX (CC75), the level of the resonant return
 bank after the distortion (see KICK_MENU2.md).
 On retrigger, the old tail fades over 2 ms before the new transient rises.
 
-EXT IN1 is disabled in software at the input multiply, so a floating or
-unplugged input contributes no ADC noise. Function + Menu 2 on KICK maps one
+The two audio inputs are summed to mono at unity, ahead of the input gate:
+a source on either socket is heard, and one on input 1 alone is at the level
+it always was. The gate (below) keeps an unplugged socket's pickup out.
+Function + Menu 2 on KICK maps one
 control to each knob: tail-gate start (40–100 ms), Acid
 clock division, tanh compressor amount (K3 press toggles its clean
 level-matched bypass), kick gain (−15 to +21 dB), cutoff fade (K5 press

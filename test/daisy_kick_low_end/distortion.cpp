@@ -99,7 +99,8 @@ static void NoteOn(int note){ CC(CC_KICK_TAIL_PITCH, 64); Midi(0x90 | MIDI_CHANN
 static void NoteOff(int note){ Midi(0x80 | MIDI_CHANNEL_KICK, note, 0); }
 static void Render(std::vector<float>& bus, size_t samples)
 {
-    float input[2], left[2], right[2]; const float* in[2] = {input, input}; float* out[2] = {left, right};
+    // The tone is on input 1 alone: the firmware sums the two inputs to mono.
+    float input[2], silence[2] = {0, 0}, left[2], right[2]; const float* in[2] = {input, silence}; float* out[2] = {left, right};
     for(size_t done = 0; done < samples; done += 2)
     {
         for(int i=0;i<2;++i) input[i] = (float)(g_tone_level * sin(2*kPi*g_tone_hz*(double)(g_samples+i)/kRate));

@@ -156,9 +156,12 @@ static InputGate external_input_gate;
 // destroyed signal. CC11..19 (GestaltProtocol.h); all off until SEQ-23's
 // channel 7 is put in its EXT RADS mode. See effects/Gestalt.h.
 static gestalt::Engine gestalt_engine;
-// Input 2 is intentionally quarantined: leave the ADC channel disconnected
-// without allowing its floating/noisy pin to enter the external bus.
-static constexpr float EXTERNAL_INPUT_2_GAIN = 0.00f;
+// Input 2 is summed with input 1 to mono, each at unity, ahead of the input
+// gate: a source on either socket is heard, and one on input 1 alone is at
+// the level it always was. (Input 2 used to be muted because its socket
+// picked up hum when left unplugged. The gate, which came later, keeps that
+// pickup out unless it averages above -36 dBFS.)
+static constexpr float EXTERNAL_INPUT_2_GAIN = 1.00f;
 
 /*
  * Leave some mix headroom without modifying the original kick gain.
@@ -8518,7 +8521,8 @@ static void AudioCallback(
             ((external_kick_mode_target ? 1.0f : 0.0f) - external_kick_mode_mix) *
             RAW_909_SOURCE_SMOOTH_A;
 
-        float external = in[EXTERNAL_INPUT_CHANNEL_1][i] * EXTERNAL_INPUT_1_GAIN;
+        float external = in[EXTERNAL_INPUT_CHANNEL_1][i] * EXTERNAL_INPUT_1_GAIN
+                       + in[EXTERNAL_INPUT_CHANNEL_2][i] * EXTERNAL_INPUT_2_GAIN;
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);

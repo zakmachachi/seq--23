@@ -38,13 +38,16 @@ static double Db(double x){ return 20.0 * log10(std::max(x, 1e-30)); }
 
 // ------------------------------------------------------------- rendering
 static double g_tone_hz = 0, g_tone_level = 0; static uint64_t g_samples = 0;
+// Which input carries the tone: 1, 2, or 3 for both. The firmware sums the two to mono.
+static int g_tone_inputs = 1;
 static void Midi(int a, int b, int c){ ProcessMidiByte(a); ProcessMidiByte(b); ProcessMidiByte(c); }
 static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, std::max(0, std::min(127, v))); }
 static void NoteOn(int note){ CC(CC_KICK_TAIL_PITCH, 64); Midi(0x90 | MIDI_CHANNEL_KICK, note, 100); }
 static void NoteOff(int note){ Midi(0x80 | MIDI_CHANNEL_KICK, note, 0); }
 static void Render(std::vector<float>& bus, size_t samples)
 {
-    float input[2], left[2], right[2]; const float* in[2] = {input, input}; float* out[2] = {left, right};
+    float input[2], silence[2] = {0, 0}, left[2], right[2]; float* out[2] = {left, right};
+    const float* in[2] = {(g_tone_inputs & 1) ? input : silence, (g_tone_inputs & 2) ? input : silence};
     for(size_t done = 0; done < samples; done += 2)
     {
         for(int i=0;i<2;++i) input[i] = (float)(g_tone_level * sin(2*kPi*g_tone_hz*(double)(g_samples+i)/kRate));
@@ -59,7 +62,7 @@ static void Boot()
     try{ firmware_main(); }catch(const daisy::HostAudioStarted&){}
     kick_trigger_pending = false;
     perf_quarter_note_ms = 60000.f / 185.f;
-    g_tone_hz = g_tone_level = 0;
+    g_tone_hz = g_tone_level = 0; g_tone_inputs = 1;
 }
 static int CcForHz(float hz){ int best=0; for(int c=0;c<128;++c) if(fabsf(kickdaisy::bpfHz((uint8_t)c)-hz) < fabsf(kickdaisy::bpfHz((uint8_t)best)-hz)) best=c; return best; }
 static double Peak(const std::vector<float>& v, size_t from = 0, size_t to = ~size_t(0))
@@ -375,6 +378,28 @@ static void Retrigger()
     }
 }
 
+// ============================================ EXT IN: both inputs, mono
+// A source on either input socket is heard at the same level, and both
+// together add up: the two inputs are summed to mono ahead of the gate.
+static void InputSum()
+{
+    double level[4] = {0, 0, 0, 0};
+    for(int inputs = 1; inputs <= 3; ++inputs)
+    {
+        Boot();
+        CC(CC_MIX_LINE_GAIN, 64);       // unity: the earlier tests leave it elsewhere
+        g_tone_inputs = inputs; g_tone_hz = 997; g_tone_level = 0.1;
+        std::vector<float> bus; Render(bus, 48000);
+        level[inputs] = Rms(bus, 24000, 24000);
+    }
+    g_tone_inputs = 1;
+    printf("EXT IN 997 Hz at 0.1: input 1 alone %.5f, input 2 alone %.5f, both %.5f (%.2f dB above one)\n",
+           level[1], level[2], level[3], Db(level[3] / level[1]));
+    CHECK(level[1] > 0.01, "input 1 alone is not heard (rms %.6f)", level[1]);
+    CHECK(fabs(level[2] - level[1]) < 1e-6, "input 2 alone (%.6f) is not at input 1's level (%.6f)", level[2], level[1]);
+    CHECK(fabs(Db(level[3] / level[1]) - 6.02) < 0.2, "both inputs are %.2f dB above one, not 6 dB", Db(level[3] / level[1]));
+}
+
 int main()
 {
     printf("output_stage: production callback, 2-sample blocks\n");
@@ -383,6 +408,7 @@ int main()
     Compressor();
     CeilingGrid();
     Retrigger();
+    InputSum();
     if(failures){ printf("output_stage: %d FAILED checks\n", failures); return 1; }
     printf("output_stage: PASS\n");
     return 0;
