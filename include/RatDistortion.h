@@ -68,16 +68,29 @@ struct RatDistortion {
 // the midpoint (the two agree to ~-100 dB there). Delays half a sample at
 // the rate it runs at. Separate from RatDistortion so that struct's layout
 // is unchanged for the Acid Seed.
+// The log term is only evaluated when the antiderivative branch is taken
+// (g0 is recomputed from u0 if the previous sample skipped it), so silence
+// and low levels cost one tanh per sample instead of three transcendentals.
 struct RatKneeAdaa {
-    float u0=0.f,g0=0.f;
-    void Reset(){u0=0.f;g0=.69314718f;}
+    float u0=0.f,g0=.69314718f;
+    bool g0Valid=false;
+    void Reset(){u0=0.f;g0=.69314718f;g0Valid=true;}
     static float LogTerm(float a){ // log1p(exp(-2a)), a >= 0
         return a>40.f?0.f:(a>9.f?expf(-2.f*a):log1pf(expf(-2.f*a)));
     }
     float Process(float u){
-        const float a=fabsf(u),g=LogTerm(a),d=u-u0;
-        const float y=fabsf(d)>.02f?((a-fabsf(u0))+(g-g0))/d:tanhf(.5f*(u+u0));
-        u0=u;g0=g;
+        const float d=u-u0;
+        float y;
+        if(fabsf(d)>.02f){
+            const float a=fabsf(u),g=LogTerm(a);
+            if(!g0Valid)g0=LogTerm(fabsf(u0));
+            y=((a-fabsf(u0))+(g-g0))/d;
+            g0=g;g0Valid=true;
+        }else{
+            y=tanhf(.5f*(u+u0));
+            g0Valid=false;
+        }
+        u0=u;
         return y;
     }
 };

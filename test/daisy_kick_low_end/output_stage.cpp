@@ -334,6 +334,47 @@ static void Latency()
     }
 }
 
+// ==================================================== 5. retrigger
+// A retriggered hit must not be louder than a fresh one by enough to reach
+// the limiter at unity line gain: the limiter would duck that hit's body and
+// rolls would sound uneven. Measured at 0 dB, where the limiter can act.
+static void Retrigger()
+{
+    for(int wave : {0, 127}) for(double bpm : {150.0, 185.0})
+    {
+        Boot();
+        CC(CC_MIX_EXT_KICK_MODE, 0); CC(CC_CHARACTER_MODEL, 0);
+        CC(CC_MACKIE_AMOUNT, 0); CC(CC_TUBE_AMOUNT, 0); CC(CC_RAT_AMOUNT, 0);
+        CC(CC_BPF_LAYER_COUNT, 0); CC(CC_MIX_BPF_GAIN, 89); CC(CC_MIX_LINE_GAIN, 64);
+        CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_KICK_DUB_ECHO, 0);
+        CC(CC_HARMONICS, wave); CC(CC_KICK_SHAPE_ABSOLUTE, 64); CC(CC_KICK_SWEEP_TIME, 64);
+        CC(CC_DECAY_ABSOLUTE, 76); CC(CC_TAIL_DELAY_ABSOLUTE, 127);
+        // Boot() keeps the patch of the test before. The BPF layer count is
+        // latched at a Note-On and its boost then fades over a few ms, so
+        // the first hit after layers are switched off still has a boosted
+        // strike: play one hit to settle the patch before the reference.
+        std::vector<float> bus; Render(bus, 24000);
+        NoteOn(43); Render(bus, 960); NoteOff(43); Render(bus, 144000);
+        const size_t hit = (size_t)(kRate * 60.0 / bpm / 4.0) / 2 * 2;
+        const size_t fresh = bus.size();
+        NoteOn(43); Render(bus, 960); NoteOff(43); Render(bus, 240000);
+        output_limiter.lowest_gain = 1.f;
+        const size_t first = bus.size();
+        for(int h = 0; h < 8; ++h){ NoteOn(43); Render(bus, hit); }
+        NoteOff(43);
+        const double fresh_peak = Peak(bus, fresh, fresh + hit), retrigger_peak = Peak(bus, first + hit);
+        const double fresh_body = Peak(bus, fresh + 1920, fresh + 3840);
+        const double retrigger_body = Peak(bus, first + 5 * hit + 1920, first + 5 * hit + 3840);
+        printf("retrigger: WAVE %3d, 16ths at %.0f BPM, line 0 dB: peak %.3f vs fresh %.3f (x%.2f), limiter %.2f dB, body 40-80 ms %+.2f dB vs fresh\n",
+               wave, bpm, retrigger_peak, fresh_peak, retrigger_peak / fresh_peak,
+               Db(output_limiter.lowest_gain), Db(retrigger_body / fresh_body));
+        CHECK(fresh_peak > .66 && fresh_peak < .76, "WAVE %d %.0f BPM: reference hit peak %.3f, expected ~0.71", wave, bpm, fresh_peak);
+        CHECK(output_limiter.lowest_gain == 1.f, "WAVE %d %.0f BPM: retriggers duck the limiter by %.2f dB", wave, bpm, Db(output_limiter.lowest_gain));
+        CHECK(retrigger_peak <= 1.12 * fresh_peak, "WAVE %d %.0f BPM: retriggered peak %.2f x fresh", wave, bpm, retrigger_peak / fresh_peak);
+        CHECK(fabs(Db(retrigger_body / fresh_body)) < .05, "WAVE %d %.0f BPM: retriggered body %+.2f dB vs fresh", wave, bpm, Db(retrigger_body / fresh_body));
+    }
+}
+
 int main()
 {
     printf("output_stage: production callback, 2-sample blocks\n");
@@ -341,6 +382,7 @@ int main()
     Latency();
     Compressor();
     CeilingGrid();
+    Retrigger();
     if(failures){ printf("output_stage: %d FAILED checks\n", failures); return 1; }
     printf("output_stage: PASS\n");
     return 0;

@@ -1176,7 +1176,10 @@ static constexpr float RAW_909_BODY_HOLD_MS = 100.0f;
 static constexpr uint32_t RAW_909_TMOD_START_SAMPLES = 4800; // 100 ms
 static constexpr float RAW_909_ATTACK_HARMONIC_COEFF = 0.9965338f; // 6 ms
 static constexpr uint32_t RAW_909_RETRIGGER_SAMPLES = 240; // 5 ms two-voice handoff
-static constexpr uint32_t RAW_909_TAIL_RELEASE_SAMPLES = 96; // 2 ms, old tail clears ahead of impact
+// 1 ms: the outgoing hit is gone before the new strike's first peak. At 2 ms
+// the two still overlapped there, so a retriggered hit peaked up to 1.36x a
+// fresh one (full square, 16ths at 185 BPM) and ducked the output limiter.
+static constexpr uint32_t RAW_909_TAIL_RELEASE_SAMPLES = 48;
 
 static inline float Decay60Coefficient(float seconds)
 {
@@ -4672,6 +4675,9 @@ struct KickBusCompressor
         {
             amount = 0.0f; fast_reduction = slow_reduction = 0.0f;
             level = -20.0f;
+            // No peak from before the bypass may steer the gain afterwards.
+            peak[0] = peak[1] = peak[2] = 0.0f;
+            bucket_age = 0;
             return x;
         }
         amount += (amount_target - amount) * AMOUNT_A;
@@ -5021,7 +5027,13 @@ struct MacroTubeProcessor
     {
         static constexpr float A = 2.2f, B = 0.55f;
         float v0, r0;
-        void Reset(){ v0 = 0.0f; r0 = 1.0f; }
+        // Rest at the operating point, so the first segment after a reset
+        // is not averaged from 0 to the bias.
+        void Reset(float bias)
+        {
+            v0 = bias;
+            r0 = bias < 0.0f ? sqrtf(1.0f + B * bias * bias) : 1.0f;
+        }
         static float Integral(float v, float r)
         {
             return v >= 0.0f ? v / A - log1pf(A * v) / (A * A) : v * v / (r + 1.0f);
@@ -5054,8 +5066,8 @@ struct MacroTubeProcessor
         os.Reset();
         plate_bump.Reset();
         plate_bump.SetBandpass(180.0f, 0.70f, SAMPLE_RATE*4.0f);
-        stage_1.Reset();
-        stage_2.Reset();
+        stage_1.Reset(TUBE_STAGE1_BIAS);
+        stage_2.Reset(TUBE_STAGE2_BIAS);
 
         previous_input = 0.0f;
         pre_lp_1 = pre_lp_2 = 0.0f;
@@ -5080,7 +5092,7 @@ struct MacroTubeProcessor
             couple_out_x = couple_out_y = 0.0f;
             block_1 = block_2 = 0.0f;
             post_lp_1 = post_lp_2 = 0.0f;
-            stage_1.Reset(); stage_2.Reset();
+            stage_1.Reset(TUBE_STAGE1_BIAS); stage_2.Reset(TUBE_STAGE2_BIAS);
             os.Push(pre_lp_2);os.ClearOutput();
             plate_bump.Process(0.0f);
             return 0.0f;
@@ -8251,9 +8263,13 @@ static void AudioCallback(
             amp_env_trigger_start_gain = amp_env_gain;
             // A generated hit sets its own onset; the envelope only opens
             // behind it (AmpEnvVoiceOpenGain). An external source keeps the
-            // 1 ms ramp from the current gain.
+            // 1 ms ramp from the current gain, and so does a legato bass
+            // note (SHAPE 0): its voice carries phase and level over, so it
+            // is already sounding when the envelope opens and a 7-sample
+            // opening would click.
             amp_env_voice_attack = !external_kick_mode_target &&
-                                   external_kick_mode_mix < 0.000001f;
+                                   external_kick_mode_mix < 0.000001f &&
+                                   !kick_voice.sustained;
             kick_voice_previous_level = amp_env_voice_attack ? amp_env_gain : 1.0f;
             raw_kick_age_samples = 0;
             const float sweep_ms = KickSweepTimeMs(kick_sweep_time);
@@ -8296,8 +8312,8 @@ static void AudioCallback(
             const float t = float(kick_voice_handoff_age) /
                             float(RAW_909_TAIL_RELEASE_SAMPLES);
             // Keep the new strike at full level and release only the old
-            // tail with a zero-slope 2 ms fade. The old tail is gone before
-            // the new voice's 1 ms attack reaches its full transient.
+            // tail with a zero-slope 1 ms fade. The old tail is gone before
+            // the new voice reaches its first peak.
             // The outgoing hit continues at the level the amp envelope was
             // passing (kick_voice_previous_level), compensated for the
             // envelope's scheduled opening, so a gated-off tail is not
