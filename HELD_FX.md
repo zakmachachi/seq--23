@@ -17,7 +17,7 @@ pad; amber marks earlier keys still held.
 | 1 | KICK MUTE | Suppresses new generated hits while held. Existing kick tails keep ringing; MIDI triggers and clock continue. The first kick after release sounds normally. |
 | 2 | RANDOM KICK HPF | Chooses a held cutoff from 140–800 Hz on the first kick, then bypasses on the next kick after release. |
 | 3 | KICK +1 | Raises kick MIDI pitch by one semitone from the next kick until the first kick after release. |
-| 4 | KICK DECAY 40 ms | New hits use the minimum 40 ms body decay while held. A hit already ringing keeps the decay it started with. |
+| 4 | PUNCH END DECAY | New hits are cut to the back-menu PUNCH END (K1 / CC67, 40–150 ms) whatever DECAY is set to, including its infinite hold: full level for the first 40%, then a smooth fall that is 30 dB below the hit's peak at PUNCH END. A hit already ringing keeps the decay it started with. |
 | 5 | INDUSTRIAL FX | KICK channel only. Reserved: the external-audio industrial FX are not in the current kick engine's audio path. |
 | 6 | REVERSE (v1.5.0) | KICK channel only. Kicks play reversed from the next kick while held; release returns to the Menu 2 reverse setting. |
 | 7 | RANDOM CUE | KICK channel only. Rolls a new cue preset (pitch, decay, sometimes shape). Hear it with step 15, keep it with step 16. |
@@ -25,8 +25,8 @@ pad; amber marks earlier keys still held.
 | 9 | RANDOM BPF (v1.5.0) | holds a random three-layer Kick BPF, rolled once per hold. No retrigger. |
 | 10 | RATCHET | internal Kick retriggers accelerate 1/4 → 1/8 → 1/16 → 1/32 across one bar. |
 | 11 | KICK LEVEL DOWN | Ramps the kick to a quiet level over about two seconds; release restores it over about half a second. Press and release take effect at the next kick. |
-| 12 | DUB ECHO | shortens new kick decays and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
-| 13 | GROUND SCREAM (v1.5.0) | plays crackle, 500 ms silence and a four-second solo 50 Hz feedback scream. Kick hits then return at 150 ms decay and ramp up over four seconds; the scream ducks on kicks and fades after release (at once if the transport is stopped). |
+| 12 | DUB ECHO | cuts new kicks to PUNCH END like pad 4 and adds the clocked, high-passed echo/reverb. Above-unity feedback makes repeats grow into bounded saturation. Press takes effect at a kick; release stops the send immediately and lets the stored tail fade. |
+| 13 | BPF LFO | one full-gain resonant BPF band (+24 dB, Q 5) sweeps 120 Hz → 3.2 kHz → 120 Hz on a log axis, one triangle cycle per bar, locked to MIDI clock. Starts at the low end on the first kick or quarter after the press (at once, free-running at the last tempo, when stopped). Takes over the Menu 2 BPF while held and restores it on release. Replaces the v1.5.0 ground scream (same CC70). |
 | 14–16 | PREVIOUS / AUDITION / KEEP | KICK channel only. 14 returns to the previous kick, holding 15 plays the cue, 16 keeps the cue. |
 
 FUNCTION + steps 1–3 bypass these pads and stay the knob-loop record
@@ -40,13 +40,20 @@ channel. Changing focus does not clear an active kick performance hold.
 The external effects retain latest-held priority: pressing another external pad
 selects it at the next boundary, and releasing returns to the preceding held pad.
 Steps 1, 9 and 10 are independent kick controls, so mute + BPF/retrigger + ratchet
-can be held together in any press order. Pad 9 starts/stops on a kick or quarter boundary; pad 10
+can be held together in any press order. Pads 9 and 13 can be held together:
+pad 13's sweep wins while both are held (one band, pad 9's random layers are
+suspended); lifting 13 with 9 still held returns pad 9's rolled bands at once,
+and lifting both restores the saved Menu 2 BPF (layer count and centres). Pad 9 starts/stops on a kick or quarter boundary; pad 10
 starts on that boundary and stops retriggering on release. Its bar has 15 hits
 (1 + 2 + 4 + 8); coincident ordinary kick triggers merge into one hit. Releasing the final pad fades to the ordinary external
 FX chain over 8 ms. Changing effects fades the old one out over 8 ms, then the
 new one in over 12 ms; there is no buffer clearing/allocation during that switch.
 
 ## Timing and safety
+
+The Seed's beat grid follows the MIDI spec: the first clock after Start is
+the downbeat, so quarter edges land on clocks 1, 25, 49… Continue resumes the
+count where Stop left it.
 
 While transport runs, a request waits for the **next received kick or quarter
 note, whichever arrives first**. A live press cannot be applied to a beat that
@@ -69,9 +76,9 @@ block precede the actual boundary commit.
 Existing external pump/repeat/filter, pitch, reverb, bitcrush and Erosion
 processing → **held FX** → existing mono mixer/glue/ceiling.
 
-Pad 9 takes over the generated kick's three BPF layers temporarily and
-retriggers the kick at eighth-note intervals through the normal MIDI trigger
-path. No audio capture buffer is used. Pad 10 uses the normal internal kick trigger path, preserving the voice's
+Pad 9 takes over the generated kick's three BPF layers temporarily. The BPF
+is in the kick's own path ahead of Mackie/Tube/RAT, so it is audible with the
+character at zero. No audio capture buffer is used. Pad 10 uses the normal internal kick trigger path, preserving the voice's
 phase reset and retrigger bridge. It does not send extra MIDI or Eurorack pulses.
 Other pads affect the external lane. The shared output glue still responds to
 their combined level. HAZARD may generate clicks with silent external input.
@@ -117,6 +124,8 @@ All CCs use **channel 15**; the existing receiver and its USART3 IRQ are unchang
 | 84 | MIX | 0–127, default 112; smoothed dry/wet blend |
 | 85 | Held-state keepalive | Any value; send at least every 200–500 ms while holding |
 | 86 | Independent kick layers | Bit 0: pad 1 BPF; bit 1: pad 9 BPF/retrigger; bit 2: pad 10 ratchet; 0 clears |
+| 63 | Pads 4/12 PUNCH END decay | ≥64 while held: new hits end at PUNCH END (CC67) |
+| 70 | Pad 13 BPF LFO | ≥64 while held; 0 releases |
 
 The Teensy sends external pad selection, absolute kick-layer bits and keepalive; the other four CCs are optional
 external-sequencer overrides, not newly assigned knobs. They are global to this
@@ -159,10 +168,13 @@ is intentionally quieter than the original audio.
 ## Validation
 
 `bash test/held_fx/run.sh` checks priority, release ownership, retries, disconnect
-lease, causal quantization, Stop, legacy gestures, stacked kick layers, exact ratchet timing, loop continuity, macro endpoints, finite bounded
+lease, causal quantization, Stop, legacy gestures, stacked kick layers, exact ratchet timing, the BPF LFO's bar rate and clock re-anchoring, macro endpoints, finite bounded
 output, circular-buffer wrapping, exact release and preserved DECAY attack under
 ASan/UBSan. `bash test/held_fx/integration.sh` exercises the production MIDI
-parser/audio callback, clock/kick start, GPIO continuity and per-pad isolation.
+parser/audio callback, clock/kick start, GPIO continuity and per-pad isolation;
+its `kick_pads.cpp` measures the pad 4/12 PUNCH END fall (3 SHAPE × 6 DECAY × 5
+PUNCH END), the BPF's band gain/bypass/stability, the pad 13 sweep against MIDI
+clock with pad 9 precedence and restore, and the beat phase after Start/Continue.
 `bash test/kick_host/run.sh` also covers all held-effect OLED text bounds.
 
 Build both firmware images for this feature. No upload is part of this change.

@@ -1,19 +1,19 @@
 Held kick controls target the Kick Seed across every selected channel and page;
 they never redirect those effects to the channel currently being edited.
-Steps 1/2/3/4/11 retain their hit suppression, random HPF, pitch, short decay
-and level ramp. Step 12 is a held dub echo; its input send stops on release and
-the repeats fade over three sixteenth-note steps. Step 13 starts at a kick
-boundary with a 12 ms static crackle, then 500 ms of silence. The distorted
-50 Hz feedback scream then plays alone for four seconds. Kick hits return at
-150 ms decay and ramp from silence to full level over four seconds. The scream ducks on each kick and fades
-over 800 ms after the first kick boundary after release. See
+Steps 1/2/3/11 retain their hit suppression, random HPF, pitch and level
+ramp. Step 4 cuts each new hit to the back-menu PUNCH END (K1, 40–150 ms)
+whatever DECAY is set to. Step 12 is a held dub echo with the same PUNCH END
+cut; its input send stops on release and the repeats fade over three
+sixteenth-note steps. Step 13 is a held BPF LFO: one resonant band sweeps
+120 Hz → 3.2 kHz → 120 Hz once per bar, locked to MIDI clock. See
 [HELD_FX.md](HELD_FX.md).
 
 # KICK sound and FX menus
 
 **Current audio-engine note:** the Seed is in the incremental raw-909 phase.
 The active path is one oscillator or EXT KICK input, an optional
-three-layer BPF bank into the selected Mackie/Tube model, then clocked reverse,
+three-layer resonant BPF in the kick path, then the selected Mackie/Tube/RAT
+model, clocked reverse,
 the tail gate and routed internal reverb. With EXT KICK off, EXT IN1 is
 still a live passthrough; the PUMP sidechain affects only that external branch.
 Function + Menu 2 now gives each knob one end-stage control. Standalone HPF/LPF,
@@ -99,17 +99,17 @@ remain compatible. Existing motion-lane parameter IDs are unchanged.
 
 ## Tail gate and back menu (v1.3.0)
 
-The kick's 5 ms attack / 20 ms release AHD is applied before internal reverb/delay, so the clean low/sub tail and effect send stop together while the effect tail can ring. Retriggers continue from the current envelope level instead of restarting it from zero. The original brief 5 ms raised-cosine voice handoff is retained. CC42 places most knob values across 90–400 ms, while preserving sweep-length holds at the low end and whole-note holds at the top. The separate tail gate starts at the Function + Menu 2 time (0–200 ms, CC64 about 130 ms) and holds silence for a fixed 32 ms when CC43 is on. Back-menu K5 still selects a 2–60 ms gate edge; K5 off restores the existing 3 ms edge.
+The kick's 5 ms attack / 20 ms release AHD is applied before internal reverb/delay, so the clean low/sub tail and effect send stop together while the effect tail can ring. Retriggers continue from the current envelope level instead of restarting it from zero. The original brief 5 ms raised-cosine voice handoff is retained. CC42 places most knob values across 90–400 ms, while preserving sweep-length holds at the low end and whole-note holds at the top. The separate tail gate starts at the back-menu PUNCH END (40–150 ms, CC64 about 95 ms) and holds silence for a fixed 32 ms when CC43 is on. Back-menu K5 still selects a 2–60 ms gate edge; K5 off restores the existing 3 ms edge.
 
 The single body oscillator resets each shaped kick and follows the pitch sweep. A new hit starts its own envelope; the outgoing kick is crossfaded away over 5 ms and then stopped. With no new trigger, the current hit rings out naturally. DECAY is captured per hit, so a new shorter value applies to the next trigger without changing the current hit. At SHAPE=0, the oscillator carries phase and glides across notes without resetting its envelope. Sequencer note-off controls that legato voice; DECAY sets its body fall, while the maximum holds sustain only while the MIDI gate remains on and releases smoothly after note-off. For shaped kicks, DECAY sets the body tail after the 60 ms plateau. SHAPE controls attack sweep depth and character; SWEEP sets pitch-sweep timing independently.
 
-Since v1.5.0 step 6 is a held REVERSE and step 8 a held DRIVE flip (see [HELD_FX.md](HELD_FX.md)); the previous/cue overlay voices they used to trigger stay disabled because they caused audio callback hangs. Step 11 ramps the kick down to a quiet level over about two seconds, then restores it over about half a second after release; both edges are quantized to a kick. Step 12 shortens each new kick and enables the clocked, high-passed internal dub echo/reverb. Its above-unity feedback builds repeated echoes into a bounded saturation; on release, new send stops immediately and the repeats fade over three sixteenth-note steps. Step 13 starts with a 12 ms static crackle and 500 ms dead-air pause, followed by a four-second solo distorted 50 Hz ground-loop feedback scream. Kicks then return with a 150 ms decay and a four-second volume ramp; they sidechain the scream. Release is quantized to a kick, then the scream fades over 800 ms.
+Since v1.5.0 step 6 is a held REVERSE and step 8 a held DRIVE flip (see [HELD_FX.md](HELD_FX.md)); the previous/cue overlay voices they used to trigger stay disabled because they caused audio callback hangs. Step 11 ramps the kick down to a quiet level over about two seconds, then restores it over about half a second after release; both edges are quantized to a kick. Steps 4 and 12 cut each new hit to PUNCH END: the strike keeps full level for the first 40% of PUNCH END (the 100 ms plateau is bypassed), then one smooth exponential fall reaches −30 dB below the hit's peak at PUNCH END (measured within ±3% for every DECAY, including the infinite hold, and every PUNCH END). The cut is latched per hit, so a hit already ringing keeps the decay it started with. Step 12 also enables the clocked, high-passed internal dub echo/reverb. Its above-unity feedback builds repeated echoes into a bounded saturation; on release, new send stops immediately and the repeats fade over three sixteenth-note steps. Step 13 (CC70) sweeps one full-gain (+24 dB, Q 5) BPF band once per bar; it replaced the v1.5.0 50 Hz ground-scream machine.
 
 The back menu (FUNCTION + MENU2 while KICK is selected) has one sound parameter per knob:
 
 | Knob | Control |
 | --- | --- |
-| 1 | Tail gate start / CC67, 0–200 ms; CC64 remains about 130 ms, with fine control across the audible zone. |
+| 1 | PUNCH END / CC67, 40–150 ms (40 + value × 110 / 127). Starts the tail gate and sets where pads 4 and 12 cut each hit. |
 | 2 | Acid Seed clock division / CC108: 1/16, 1/8, 1/4, dotted quarter, 1/2, 3/4 or 1 bar. Sent to active Acid parts. |
 | 3 | Tanh compressor amount / CC68. Press K3 / CC69 to enable or cleanly bypass it. A smoothed level matcher supplies makeup gain; bypass returns the untouched signal at unity. |
 | 4 | Kick output gain / CC53, −15 to +21 dB; centre is unity. |
@@ -134,7 +134,7 @@ Four per-hit kick controls live on Menu 1:
 
 TMOD resets its triangle LFO on every hit. TUNE supplies its signed ±12-semitone depth; at 64, TMOD has no audible effect. TMOD zero holds pitch still; increasing it introduces a slow wobble first, then higher rates. The triangle begins at zero excursion, so there is no pitch step at note-on or at the bottom of the control. Note-On velocity carries TUNE; CC77 is used for the value zero, which Note-On cannot carry. At SHAPE zero, pitch sweep, attack harmonics, HARM and TUNE/TMOD are removed. Phase and envelope continue across legato sequencer notes; matching note-off gates the bass. DECAY remains active: maximum holds while the note is gated, then uses a smooth release. SWEEP, TMOD and HARM are latched per hit. The screen scope shows the generator before external FX.
 
-BPF is three serial, broad peaking-EQ mid sections. Each CC44–46 tunes one centre logarithmically from 85–3200 Hz; each active section reaches +15 dB with a two-octave bandwidth. CC47 selects 0–3 sections and CC56 controls their common boost. The BPF display shows every stored centre and which sections are active. The Mackie restores the earlier input rolloff, asymmetric overload, broad body/presence shaping and second overload stage. Both nonlinear stages run at 4x with anti-alias FIR conversion; the dry lane is delayed 48 samples to match. This remains a musical approximation of a Mackie channel, not a component-exact circuit model.
+BPF is three serial resonant band boosts in the kick's own path, ahead of the dry/character split, so it is audible with Mackie/Tube/RAT at zero and still drives them. Each CC44–46 tunes one centre logarithmically from 85–3200 Hz; each active section is a Q 5 state-variable bell reaching +24 dB at full CC56 (+16.8 dB at the 0.70 default; one layer at 800 Hz raises the kick's band energy by about 15 dB). A section tuned within half an octave of an earlier one shares its boost (÷4, ÷9) instead of stacking. CC47 selects 0–3 sections, latched per hit; 0 is an exact bypass. Coefficients update at 1 kHz with a per-sample ramp, so sweeps do not zipper. Levels get hot at low centres (one section at 85 Hz, full gain: about +13 dB peak). The BPF display shows every stored centre and which sections are active. The Mackie restores the earlier input rolloff, asymmetric overload, broad body/presence shaping and second overload stage. Both nonlinear stages run at 4x with anti-alias FIR conversion; the dry lane is delayed 48 samples to match. This remains a musical approximation of a Mackie channel, not a component-exact circuit model.
 
 Pre-v19 patches load with bitcrush off; pre-v18 CURVE is not imported as an LFO rate.
 
