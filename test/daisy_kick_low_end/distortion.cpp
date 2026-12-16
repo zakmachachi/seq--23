@@ -249,8 +249,17 @@ int main(int argc, char** argv)
         {"ext 5.3k", "rat 64", -72, "RAT half drive (before -38)"},
         {"ext 1.9k", "rat 127", -70, "RAT full drive (before -36)"},
         {"kick46 square", "rat 127", -76, "RAT full drive on a square kick (before -46)"},
-        {"ext 5.3k", "tube 127", -65, "Tube full drive, 4x + ADAA (before -63)"},
-        {"ext 1.9k", "bpf max + mackie 127", -68, "3 BPF bands on the tone into Mackie (before -26)"},
+        // Tube's return was raised 8 dB (TUBE_OUTPUT_GAIN 0.20 -> 0.50) so
+        // it is as loud as the other models; its products rise with it by
+        // the same 8 dB against the unchanged clean kick underneath.
+        {"ext 5.3k", "tube 127", -60, "Tube full drive, return +8 dB (was -71 at the old return level; before 4x + ADAA -63)"},
+        {"kick46 square", "tube 127", -74, "Tube full drive on a square kick, return +8 dB (was -83.5)"},
+        // Mackie at full is 100 % distorted. The old -68 was measured
+        // against the +33 dB EQ'd clean copy that used to sit beside the
+        // distorted tone (35 %); against the distorted tone alone the same
+        // products read -47. A 1.9 kHz sine with three bands stacked on it
+        // is not a kick: the kick rows stay below -85.
+        {"ext 1.9k", "bpf max + mackie 127", -46, "3 BPF bands on the tone into Mackie, no clean copy (before -26)"},
         {"ext 5.3k", "bpf max + mackie 127", -75, "3 BPF bands on the tone into Mackie (before -61)"},
     };
     for(const Row& row : rows)

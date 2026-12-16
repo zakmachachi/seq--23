@@ -5028,7 +5028,9 @@ static constexpr float TUBE_BLOCKING_RECOVER_A = 0.0000868f; /* ~60 ms at the 4x
  * at amount 0.3) while +1 adds to it like the old Tube did (0.70 -> 0.83 ->
  * 0.96 at 0.3/0.8, old engine 0.81 -> 0.86 -> 0.94).
  */
-static constexpr float TUBE_OUTPUT_GAIN = 0.20f; // leave headroom for the additive return
+// Was 0.20 to leave headroom under the old output clipper. Under the peak
+// limiter that left the Tube 7-11 dB weaker than the Mackie at full amount.
+static constexpr float TUBE_OUTPUT_GAIN = 0.50f;
 
 
 struct MacroTubeProcessor
@@ -5249,7 +5251,11 @@ struct MacroTubeProcessor
 
 struct MacroCharacterProcessor
 {
-    static constexpr float MAX_PARALLEL_BLEND = 0.65f;
+    // 1.0: at full amount Mackie and RAT are in strict series, EQ ->
+    // distortion, with no clean copy of the kick beside them. A clean copy
+    // carries the EQ's boost around the distortion, and the two are then
+    // heard apart: EQ on the strike, distortion on the tail.
+    static constexpr float MAX_PARALLEL_BLEND = 1.0f;
     MacroMackieProcessor mackie;
     MacroTubeProcessor tube;
     RatDistortion rat;
@@ -5291,11 +5297,19 @@ struct MacroCharacterProcessor
         tube_return_dc_state = 0.0f; tube_fundamental_notch.Reset();
     }
     bool rat_idle = false;
+    // Two more tone poles at 2.8 kHz (192 kHz rate) and a level trim, on
+    // the kick only. At full amount the clipper squares a bass note and
+    // the single 4.2 kHz pole left 35 dB more energy above 5 kHz than the
+    // Mackie or Tube: a buzz that read as digital clipping.
+    static constexpr float RAT_TONE_A = 0.08757f;
+    static constexpr float RAT_RETURN_GAIN = 0.80f;
+    float rat_tone_1 = 0.0f, rat_tone_2 = 0.0f;
     void PrepareRat()
     {
+        rat_tone_1 = rat_tone_2 = 0.0f;
         rat.Reset();rat.SetSampleRate(SAMPLE_RATE);rat_knee.Reset();
         rat_oversampling.ClearOutput();
-        rat_alignment.Reset(48-24);
+        rat_alignment.Reset(48-24-5); // the two tone poles delay the wet ~5 samples
     }
     // Track the settled kick fundamental so the Tube return leaves it to
     // the clean kick (called on every kick trigger).
@@ -5397,11 +5411,13 @@ struct MacroCharacterProcessor
             rat_oversampling.Push(input);
             float decimated=0.f;
             for(int phase=0;phase<4;++phase){
-                const float y=rat_oversampling.Downsample(
-                    rat.ProcessOversampled(rat_oversampling.Upsample(phase),drive,rat_knee),phase==0);
+                rat_tone_1+=RAT_TONE_A*(rat.ProcessOversampled(
+                    rat_oversampling.Upsample(phase),drive,rat_knee)-rat_tone_1);
+                rat_tone_2+=RAT_TONE_A*(rat_tone_1-rat_tone_2);
+                const float y=rat_oversampling.Downsample(rat_tone_2,phase==0);
                 if(phase==0)decimated=y;
             }
-            float wet=rat_alignment.Process(decimated);
+            float wet=rat_alignment.Process(decimated*RAT_RETURN_GAIN);
             return AudioValueSafe(wet)?wet:input;
         }
 
@@ -5435,8 +5451,7 @@ struct MacroCharacterProcessor
         }
         else
         {
-            /* Keep at least 35% phase-aligned dry body at the extreme setting;
-             * this preserves the kick's fundamental and leaves output headroom. */
+            /* The amount crossfades from the EQ'd kick to the distorted one. */
             float amount=active_model==2?rat_amount_smoothed:mackie_amount_smoothed;
             float blend = amount * MAX_PARALLEL_BLEND;
             selected = dry_input + (colored - dry_input) * blend;
@@ -8447,9 +8462,11 @@ static void AudioCallback(
         if(!std::isfinite(raw)) raw = 0.0f;
         PROF_END(PROF_VOICE);
 
-        /* The resonant BPF is in the kick's own path, ahead of the dry /
-         * character split: audible with the character at zero, and still
-         * driven into Mackie/Tube/RAT. */
+        /* Mackie-channel order: the three-band EQ ("BPF") sits ahead of the
+         * distortion and pushes its bands into it, as a desk's EQ pushes
+         * the stage after it. Mackie and RAT are in strict series at full
+         * amount (no clean copy beside them, see ProcessWet); with every
+         * model at zero the EQ is heard on the clean kick. */
         const float banded = macro_bpf_bank.Process(raw);
         PROF_END(PROF_BPF);
         float dry = clean_alignment.Process(banded);
