@@ -75,9 +75,9 @@ static std::vector<Crossing> Crossings(const std::vector<float>& x, size_t from,
     }
     return out;
 }
-static size_t Onset(const std::vector<float>& x, size_t from = 0)
+static size_t Onset(const std::vector<float>& x, size_t from = 0, float threshold = 1e-5f)
 {
-    for(size_t n = from; n < x.size(); ++n) if(fabsf(x[n]) > 1e-5f) return n - 1;
+    for(size_t n = from; n < x.size(); ++n) if(fabsf(x[n]) > threshold) return n - 1;
     return x.size();
 }
 // The commanded drop: phase in cycles since the onset (t in samples), the
@@ -366,6 +366,11 @@ int main()
     auto hit = [&](int note){ midi(0xb0 | MIDI_CHANNEL_KICK, CC_KICK_TAIL_PITCH, 64); midi(0x90 | MIDI_CHANNEL_KICK, note, 64); };
     auto release = [&](int note){ midi(0x80 | MIDI_CHANNEL_KICK, note, 0); };
     cc(CC_MACKIE_AMOUNT, 0); cc(CC_TUBE_AMOUNT, 0); cc(CC_BPF_LAYER_COUNT, 0);
+    // The bus ends in a peak limiter at -1 dBFS. A WAVE 1 retrigger peaks
+    // 1.25x a fresh hit, which at 0 dB line gain is limited (as it should
+    // be) and then cannot equal the fresh hit sample for sample. These are
+    // voice/handover checks, so run them 6 dB down, where the bus is linear.
+    midi(0xb0 | MIDI_CHANNEL_KICK, CC_MIX_LINE_GAIN, 40);
     cc(CC_KICK_SHAPE_ABSOLUTE, .5f); cc(CC_KICK_SWEEP_TIME, .5f); cc(CC_DECAY_ABSOLUTE, .6f);
     // Long enough between configurations for every tail to have ended.
     const size_t settle = 5 * 48000;
@@ -377,10 +382,19 @@ int main()
         // Fresh hits with 2- and 16-sample blocks.
         std::vector<size_t> fresh;
         for(int block : {2, 16}){ fresh.push_back(bus.size()); hit(43); render(960, block); release(43); render(settle - 960, block); }
-        const size_t latency = Onset(bus, fresh[0]) - fresh[0];
+        // The output stage's linear-phase 4x FIR rings (~1e-4) for 12
+        // samples ahead of the onset, and its band-limited rise starts a few
+        // samples early, so a 1e-5 threshold no longer finds the hit's
+        // theta = pi start. The start is structural: voice + dry alignment +
+        // output stage; the measured rise must sit just ahead of it.
+        double fresh_peak = 0; for(size_t i = fresh[0]; i < fresh[0] + 4800; ++i) fresh_peak = std::max(fresh_peak, (double)fabsf(bus[i]));
+        const float onset_threshold = (float)(1e-3 * fresh_peak);
+        const size_t rise = Onset(bus, fresh[0], onset_threshold) - fresh[0];
+        const size_t latency = KICK_VOICE_LATENCY_SAMPLES + (size_t)clean_alignment.delay + OUTPUT_STAGE_LATENCY_SAMPLES;
+        CHECK(rise + 4 >= latency && rise <= latency, "bus onset at %zu, expected just ahead of %zu", rise, latency);
         std::vector<float> a(bus.begin() + (long)fresh[0], bus.begin() + (long)fresh[0] + 48000), b(bus.begin() + (long)fresh[1], bus.begin() + (long)fresh[1] + 48000);
         double diff = 0, peak = 0; for(size_t i = 0; i < a.size(); ++i){ diff = std::max(diff, (double)fabsf(a[i] - b[i])); peak = std::max(peak, (double)fabsf(a[i])); }
-        CHECK(Onset(bus, fresh[1]) - fresh[1] == latency, "block size moved the onset");
+        CHECK(Onset(bus, fresh[1], onset_threshold) - fresh[1] == rise, "block size moved the onset");
         CHECK(diff <= 1e-6 * peak, "WAVE %.0f TAIL %d: 2- vs 16-sample blocks differ by %.2e", wave, tail, diff);
         // The bus is not the bare voice (output filters add phase), so only
         // monotonic pitch is asserted here; equality with fresh hits below.
@@ -389,8 +403,8 @@ int main()
         const SweepResult ra = CheckSweep(head, latency, 43, .5, .5, "callback fresh hit");
         if(wave == 0.f) CHECK(ra.ok && ra.rise <= 2e-6, "callback hit: pitch rises by %.2e", ra.rise);
         const auto ref = Crossings(a, latency + 1, a.size(), peak * 2e-4);
-        printf("callback WAVE %.0f TAIL %3d: latency %zu samples, 2 vs 16-sample blocks max diff %.2e, fitted tau %+.4f%%\n",
-               wave, tail, latency, diff, 100 * ra.tau_error);
+        printf("callback WAVE %.0f TAIL %3d: latency %zu samples (rise from %zu), 2 vs 16-sample blocks max diff %.2e, fitted tau %+.4f%%\n",
+               wave, tail, latency, rise, diff, 100 * ra.tau_error);
         // Retriggers: 16ths, long decay. After the 2 ms handover the new hit
         // must be the fresh one: same crossings, same samples.
         for(double bpm : {120.0, 150.0, 185.0}) for(int block : {2, 16})

@@ -102,7 +102,7 @@ Teensy MIDI OUT is pin 20 (Serial5 TX), through a standard MIDI driver circuit. 
 |---|---|---|---|---|---|---|
 | Menu 1 | KEY | HARM | SPREAD (click: scale) | PUMP / REVERB (click: switch) | TMOD | TUNE |
 | Menu 2 | SWEEP | DECAY (click: reverse) | TAIL (click: 32 ms gap) | BPF 1–3 (click: how many) | MACKIE / TUBE (click: switch) | SHAPE |
-| FUNCTION + Menu 2 | Tail-gate start | Acid clock division | Tanh compressor (click: on/off) | Kick gain, −15 to +21 dB | Cut fade (click: on) | Reverb |
+| FUNCTION + Menu 2 | Tail-gate start | Acid clock division | Bus compressor (click: on/off) | Kick gain, −15 to +21 dB | Cut fade (click: on) | Reverb |
 
 - **HARM** adds phase-locked 2nd, 3rd and 5th harmonics to the oscillator, from a round body at zero to a harder, drum-machine kick
 - **SHAPE** is how far the pitch sweep starts above the note; at exactly zero the kick becomes a sustained sine bass that glides between notes

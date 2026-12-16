@@ -159,7 +159,7 @@ void KickMixer::restoreFrom(const SavedState& in){
 }
 
 void KickMixer::draw(Adafruit_SH1106G& d,bool focus){
-  static const char* names[CONTROL_COUNT]={"PUNCH END","ACID RATE","TANH AMT","KICK GAIN","CUT RAMP","REVERB"};
+  static const char* names[CONTROL_COUNT]={"PUNCH END","ACID RATE","COMP AMT","KICK GAIN","CUT RAMP","REVERB"};
   d.clearDisplay();d.setTextWrap(false);d.setTextColor(SH110X_WHITE);
   d.setTextSize(1);d.setCursor(0,0);d.print(focus?"KICK BACK MENU 2":"KICK END STAGE");
   for(uint8_t i=0;i<CONTROL_COUNT;++i){

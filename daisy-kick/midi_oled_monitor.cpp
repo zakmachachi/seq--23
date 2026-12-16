@@ -4572,6 +4572,247 @@ struct CharacterAlignment
     float Process(float x){float y=history[pos];history[pos]=x;if(++pos==delay)pos=0;return y;}
 };
 static CharacterAlignment clean_alignment;
+// The RAT's own 4x interpolator/decimator (zero-initialised, so it stays in
+// .bss: inside MacroCharacterProcessor it would be stored in FLASH).
+static MackieOversampling rat_oversampling;
+static RatKneeAdaa rat_knee;
+
+/* ============================================================
+   KICK OUTPUT STAGE
+   ============================================================
+
+   End of the kick bus, after reverb / dub echo and the overlay voice:
+
+     KickBusCompressor     SSL-bus-style feed-forward VCA compressor (CC68
+                           amount = threshold, CC69 enable). Its gain is a
+                           smoothed control signal, so the VCA multiply is
+                           not a waveshaper and needs no oversampling.
+     x OUTPUT_KICK_TRIM, + EXT IN passthrough, x line gain (CC53)
+     OutputLimiterCeiling  look-ahead peak limiter and soft ceiling inside
+                           a 4x island (97-tap 21 kHz Kaiser up/down, the
+                           Mackie's filter), then a final clamp at 1.0 that
+                           the tests show is never reached.
+
+   The limiter needs no added latency: the island's interpolator already
+   delays the signal by 12 samples, so the gain computed from the undelayed
+   input finishes its 9-sample duck before the peak reaches the multiply.
+   Latency of the stage: 24 samples (0.5 ms), constant in every setting.
+   ============================================================ */
+
+// Float-only log2/exp2 for the gain computers (|error| < 0.001 dB), so no
+// double-precision libm and no per-sample powf/logf.
+static inline float FastLog2(float x)
+{
+    union { float f; uint32_t i; } v;
+    v.f = x;
+    const float exponent = float(int32_t((v.i >> 23) & 255u) - 127);
+    v.i = (v.i & 0x007fffffu) | 0x3f800000u;
+    const float m = v.f - 1.0f;
+    return exponent + m * (1.4380732f + m * (-0.6747667f +
+                           m * (0.3170007f - m * 0.0803073f)));
+}
+static inline float FastExp2(float x)
+{
+    x = ClampAdded(x, -60.0f, 30.0f);
+    const float whole = floorf(x), f = x - whole;
+    union { float f; uint32_t i; } v;
+    v.i = uint32_t(int32_t(whole) + 127) << 23;
+    return v.f * (1.0f + f * (0.6929957f + f * (0.2415656f +
+                              f * (0.0517523f + f * 0.0136865f))));
+}
+
+// All levels in log2 units (1 = 6.02 dB). Zero member defaults keep it in
+// .bss; nothing here needs a non-zero start value.
+struct KickBusCompressor
+{
+    static constexpr float RATIO = 4.0f;
+    static constexpr float SLOPE = 1.0f - 1.0f / RATIO;
+    static constexpr float KNEE = 1.0f;                       // 6 dB soft knee
+    static constexpr float THRESHOLD_RANGE = 24.0f / 6.0206f;  // amount 1 = -24 dBFS
+    // Auto makeup: the static curve's reduction at -7 dBFS (the default
+    // kick's body), partly restored and capped at +6 dB, so switching it in
+    // stays roughly level-matched without driving every strike into the
+    // output limiter.
+    static constexpr float MAKEUP_REFERENCE = -7.0f / 6.0206f;
+    static constexpr float MAKEUP_FRACTION = 1.0f;
+    static constexpr float MAKEUP_MAX = 6.0f / 6.0206f;
+    static constexpr uint32_t BUCKET_SAMPLES = 432;           // 3 x 9 ms peak buckets
+    static constexpr float ATTACK_A = 0.0013879f;             // 15 ms
+    static constexpr float RELEASE_A = 0.0002083f;            // 100 ms
+    static constexpr float SLOW_ATTACK_A = 0.0000139f;        // 1.5 s
+    static constexpr float SLOW_RELEASE_A = 0.0000139f;       // 1.5 s
+    static constexpr float AMOUNT_A = 0.001f;                 // ~20 ms
+    static constexpr float MIX_STEP = 1.0f / 480.0f;          // 10 ms engage
+    static constexpr float LEVEL_STEP = 0.0415f;              // 0.25 dB
+    float peak[3];
+    uint32_t bucket_age;
+    int bucket;
+    float amount, mix, fast_reduction, slow_reduction, gain, level;
+    void Reset() { *this = KickBusCompressor(); gain = 1.0f; level = -20.0f; }
+    // Static curve: gain reduction (log2 units) for a level `over` the
+    // threshold, 4:1 with a 6 dB quadratic knee.
+    static float Reduction(float over)
+    {
+        if(over <= -0.5f * KNEE) return 0.0f;
+        if(over < 0.5f * KNEE)
+        {
+            const float k = over + 0.5f * KNEE;
+            return SLOPE * k * k / (2.0f * KNEE);
+        }
+        return SLOPE * over;
+    }
+    float Process(float x, float amount_target, bool enabled)
+    {
+        amount_target = Clamp01Added(amount_target);
+        const bool on = enabled && amount_target > 0.001f;
+        mix += ClampAdded((on ? 1.0f : 0.0f) - mix, -MIX_STEP, MIX_STEP);
+        // Exact bypass. The detector keeps running while an amount is set,
+        // so switching it in never meets a cold envelope.
+        if(mix <= 0.0f && amount_target <= 0.001f)
+        {
+            amount = 0.0f; fast_reduction = slow_reduction = 0.0f;
+            level = -20.0f;
+            return x;
+        }
+        amount += (amount_target - amount) * AMOUNT_A;
+        // Level: the largest peak of the last 18-27 ms (three 9 ms buckets),
+        // longer than half a period of a 30 Hz kick, so the detector does
+        // not ripple at the fundamental.
+        const float magnitude = fabsf(x);
+        if(++bucket_age >= BUCKET_SAMPLES)
+        {
+            bucket_age = 0;
+            bucket = bucket == 2 ? 0 : bucket + 1;
+            peak[bucket] = 0.0f;
+        }
+        if(magnitude > peak[bucket]) peak[bucket] = magnitude;
+        const float envelope = fmaxf(fmaxf(peak[0], peak[1]), fmaxf(peak[2], 1e-6f));
+        // The detected level moves in steps of at least 0.25 dB: a steady
+        // tone's sampled peaks differ slightly between windows, and tracking
+        // that would modulate it (the attack/release smooth each step).
+        const float detected = FastLog2(envelope);
+        if(fabsf(detected - level) > LEVEL_STEP) level = detected;
+        const float threshold = -amount * THRESHOLD_RANGE;
+        const float target = Reduction(level - threshold);
+        // Smoothed gain computer: a 15 ms attack lets the strike through;
+        // release is programme dependent (SSL "auto"): 100 ms after single
+        // hits, while a slow path (1.5 s up, 1.5 s down) tracks sustained
+        // compression and holds the gain steady under dense material.
+        fast_reduction += (target - fast_reduction) *
+            (target > fast_reduction ? ATTACK_A : RELEASE_A);
+        slow_reduction += (fast_reduction - slow_reduction) *
+            (fast_reduction > slow_reduction ? SLOW_ATTACK_A : SLOW_RELEASE_A);
+        const float reduction = fmaxf(fast_reduction, slow_reduction);
+        const float makeup = fminf(MAKEUP_MAX,
+            MAKEUP_FRACTION * Reduction(MAKEUP_REFERENCE - threshold));
+        gain = FastExp2(makeup - reduction);
+        if(mix <= 0.0f) return x;
+        const float wet = mix >= 1.0f ? 1.0f : SmoothstepAdded(mix);
+        return x * (1.0f + (gain - 1.0f) * wet);
+    }
+};
+static KickBusCompressor kick_bus_compressor;
+
+// Peak limiter + soft ceiling, 4x oversampled. Zero defaults (Reset() sets
+// the unity gains) so the object, with its filter history, stays in .bss.
+struct OutputLimiterCeiling
+{
+    static constexpr float LIMIT = 0.891f;        // -1 dBFS (sample and half-sample peaks)
+    static constexpr float KNEE = 0.891f;         // soft ceiling, only for inter-sample residue
+    static constexpr float CEILING = 0.955f;      // its asymptote
+    static constexpr int SMOOTH = 5;              // 5+5 box: a 9-sample duck
+    static constexpr uint32_t BUCKET_SAMPLES = 432; // 3 x 9 ms peak buckets
+    static constexpr float RELEASE_A = 0.000208f; // 100 ms
+    static constexpr float RELEASE_HYSTERESIS = 1.0593f; // 0.5 dB
+    MackieOversampling os;
+    float peak[3], box1[SMOOTH], box2[SMOOTH];
+    uint32_t bucket_age;
+    int bucket, box_pos;
+    float x1, x2, x3, held, gain_previous;
+    // Diagnostics read by the tests: samples where the soft ceiling bent the
+    // 4x signal, where the final clamp acted, and the deepest limiter gain.
+    uint32_t ceiling_samples, final_clamps;
+    float lowest_gain;
+    void Reset()
+    {
+        *this = OutputLimiterCeiling();
+        for(float& v : box1) v = 1.0f;
+        for(float& v : box2) v = 1.0f;
+        held = gain_previous = lowest_gain = 1.0f;
+    }
+    float SoftCeiling(float x)
+    {
+        const float magnitude = fabsf(x);
+        if(magnitude <= KNEE) return x;
+        ++ceiling_samples;
+        constexpr float range = CEILING - KNEE;
+        const float over = magnitude - KNEE;
+        const float shaped = KNEE + range * (over / (over + range));
+        return x < 0.0f ? -shaped : shaped;
+    }
+    float Process(float x)
+    {
+        // Peak of this sample and of the half-sample point between the two
+        // before it (4-point interpolation): catches most inter-sample peaks.
+        const float mid = 0.5625f * (x1 + x2) - 0.0625f * (x + x3);
+        const float level = fmaxf(fabsf(x), fabsf(mid));
+        x3 = x2; x2 = x1; x1 = x;
+        // Largest peak of the last 18-27 ms (three 9 ms buckets): longer than
+        // half a period of a 30 Hz kick, so a steady tone gets a steady gain
+        // (no ripple at the fundamental, no distortion from the limiter).
+        if(++bucket_age >= BUCKET_SAMPLES)
+        {
+            bucket_age = 0;
+            bucket = bucket == 2 ? 0 : bucket + 1;
+            peak[bucket] = 0.0f;
+        }
+        if(level > peak[bucket]) peak[bucket] = level;
+        const float envelope = fmaxf(fmaxf(peak[0], peak[1]), peak[2]);
+        const float required = envelope > LIMIT ? LIMIT / envelope : 1.0f;
+        // Instant duck (through the ramp below); 100 ms release towards the
+        // requirement as old peaks leave the window, but only once it is
+        // 0.5 dB above the held gain: sampled peaks of a steady tone vary a
+        // little from window to window, and following that would modulate it.
+        // Once nothing in the window needs limiting it always returns to
+        // unity, so a loud moment never leaves the output 0.5 dB down.
+        if(required <= held) held = required;
+        else if(required >= 1.0f || required > held * RELEASE_HYSTERESIS)
+            held = held > 0.9999f ? required : held + (required - held) * RELEASE_A;
+        // Two 5-sample moving averages: a smooth 9-sample duck. The 4x
+        // interpolator delays the signal 12 samples, so every gain averaged
+        // into the multiply that meets a peak already includes that peak's
+        // requirement: base-rate peaks cannot pass LIMIT, with no added delay.
+        box1[box_pos] = held;
+        float a = 0.0f; for(float v : box1) a += v;
+        box2[box_pos] = a * (1.0f / SMOOTH);
+        float g = 0.0f; for(float v : box2) g += v;
+        g *= 1.0f / SMOOTH;
+        if(++box_pos == SMOOTH) box_pos = 0;
+        if(g < lowest_gain) lowest_gain = g;
+        os.Push(x);
+        float out = 0.0f;
+        for(int phase = 0; phase < 4; ++phase)
+        {
+            const float phase_gain = gain_previous + (g - gain_previous) * float(phase + 1) * 0.25f;
+            const float y = os.Downsample(SoftCeiling(os.Upsample(phase) * phase_gain), phase == 0);
+            if(phase == 0) out = y;
+        }
+        gain_previous = g;
+        // Last resort: never reached in the tested grid (final_clamps == 0).
+        if(!(fabsf(out) <= 1.0f))
+        {
+            ++final_clamps;
+            out = out > 1.0f ? 1.0f : (out < -1.0f ? -1.0f : 0.0f);
+        }
+        return out;
+    }
+};
+static OutputLimiterCeiling output_limiter;
+#define KICK_OUTPUT_LIMITER 1 // lets the host tests read the diagnostics
+static constexpr int OUTPUT_STAGE_LATENCY_SAMPLES = 24;
+// Fixed kick-bus trim: the default kick (WAVE 0, SHAPE/DECAY 50%) peaks near
+// -3 dBFS at the DAC at 0 dB line gain, leaving the limiter untouched.
+static constexpr float OUTPUT_KICK_TRIM = 0.854f;
 
 // Mackie channel/preamp character, based on the earlier project version that
 // sounded closer to the external desk: input rolloff, asymmetrical overload,
@@ -4598,17 +4839,36 @@ struct MacroMackieProcessor
         body_band.SetBandpass(340.f,.78f,OVERSAMPLED_RATE);
         presence_band.SetBandpass(1050.f,.92f,OVERSAMPLED_RATE);
         dc_x1=dc_y1=post_lp_1=post_lp_2=0.f;
+        first_knee.Reset();second_knee.Reset();
         for(float& p:pad)p=0.f;
         pad_pos=0;
     }
-    static float Core(float x)
+    // Asymmetric soft rails c(s) = s/sqrt(1+(k s)^2), k = 1 or 1/.955,
+    // after the mild x + .02 x|x| bend (bandwidth at most doubled, still
+    // below the 96 kHz island Nyquist). The rails are antiderivative anti-
+    // aliased: the output is the mean of c over the segment between
+    // consecutive samples, F(s) = s^2/(sqrt(1+(k s)^2)+1). For same-sign
+    // samples that mean is exactly (s1+s0)/(R1+R0), R = sqrt(1+(k s)^2), so
+    // there is no cancellation, no fallback, and the cost of the plain curve
+    // (one sqrt, one division). Delays half a 4x sample.
+    struct Knee
     {
-        // sign*rail*u/sqrt(1+u^2) with u=|s|/rail equals s/sqrt(1+(s/rail)^2):
-        // same asymmetric soft rails, one division instead of two.
-        const float shaped=x+.020f*x*fabsf(x);
-        const float v=shaped*(shaped>=0.f?1.f:1.f/.955f);
-        return shaped/sqrtf(1.f+v*v);
-    }
+        float s0, r0;
+        void Reset(){ s0=0.f; r0=1.f; }
+        float Process(float x)
+        {
+            const float s=x+.020f*x*fabsf(x);
+            const float k=s>=0.f?1.f:1.f/.955f;
+            const float r=sqrtf(1.f+k*k*s*s);
+            float y;
+            if((s>=0.f)==(s0>=0.f)) y=(s+s0)/(r+r0);
+            else // opposite signs: |s-s0| >= |s|, |s0|; R carries its own k
+                y=(s*s/(r+1.f)-s0*s0/(r0+1.f))/(s-s0);
+            s0=s;r0=r;
+            return y;
+        }
+    };
+    Knee first_knee, second_knee;
     void Reset()
     {
         os.Reset();
@@ -4643,11 +4903,11 @@ struct MacroMackieProcessor
         float decimated=0.f;
         for(int phase=0;phase<4;++phase)
         {
-            const float first=Core(os.Upsample(phase)*drive);
+            const float first=first_knee.Process(os.Upsample(phase)*drive);
             const float dc=first-dc_x1+dc_r*dc_y1;
             dc_x1=first;dc_y1=dc;
             const float eq=dc+body_band.Process(dc)*.62f+presence_band.Process(dc)*.25f;
-            const float y=os.Downsample(Core(eq*1.65f),phase==0);
+            const float y=os.Downsample(second_knee.Process(eq*1.65f),phase==0);
             if(phase==0)decimated=y;
         }
         const float second=pad[pad_pos];
@@ -4747,32 +5007,46 @@ struct MacroTubeProcessor
      * point. Above the grid-conduction point the curve flattens hard; below
      * it runs into cutoff on a soft knee. Normalised so the output is zero
      * at the operating point, whatever the bias.
+     *
+     * Antiderivative anti-aliased: the plate curve is
+     * replaced by its mean over the segment between consecutive grid
+     * samples, (F(v1)-F(v0))/(v1-v0). Below the operating knee
+     * v/sqrt(1+b v^2) has F = v^2/(R+1), R = sqrt(1+b v^2), and two
+     * same-side samples give exactly (v1+v0)/(R1+R0). In grid conduction
+     * v/(1+a v) has F = v/a - ln(1+a v)/a^2; two same-side samples give
+     * 1/a - log1p(a d/(1+a v0))/(a^2 d), accurate for any step d. Delays
+     * half a 4x sample.
      */
-    static float Triode(float x, float bias)
+    struct TriodeStage
     {
-        float v = x + bias;
-
-        float plate;
-
-        if(v >= 0.0f)
+        static constexpr float A = 2.2f, B = 0.55f;
+        float v0, r0;
+        void Reset(){ v0 = 0.0f; r0 = 1.0f; }
+        static float Integral(float v, float r)
         {
-            /* Grid conduction: early, firm compression. */
-            plate = v / (1.0f + 2.2f * v);
+            return v >= 0.0f ? v / A - log1pf(A * v) / (A * A) : v * v / (r + 1.0f);
         }
-        else
+        float Process(float x, float bias)
         {
-            /* Towards cutoff: a much softer knee. */
-            float u = -v;
-            plate = -u / sqrtf(1.0f + 0.55f * u * u);
+            const float v = x + bias;
+            const float r = v < 0.0f ? sqrtf(1.0f + B * v * v) : 1.0f;
+            const float d = v - v0;
+            float plate;
+            if(v < 0.0f && v0 < 0.0f) plate = (v + v0) / (r + r0);
+            else if(v >= 0.0f && v0 >= 0.0f)
+                plate = fabsf(d) > 1e-6f
+                    ? 1.0f / A - log1pf(A * d / (1.0f + A * v0)) / (A * A * d)
+                    : 0.5f * (v + v0) / (1.0f + A * 0.5f * (v + v0));
+            else plate = (Integral(v, r) - Integral(v0, r0)) / d;
+            v0 = v; r0 = r;
+            float rest =
+                bias >= 0.0f
+                ? bias / (1.0f + A * bias)
+                : bias / sqrtf(1.0f + B * bias * bias);
+            return -(plate - rest);
         }
-
-        float rest =
-            bias >= 0.0f
-            ? bias / (1.0f + 2.2f * bias)
-            : bias / sqrtf(1.0f + 0.55f * bias * bias);
-
-        return -(plate - rest);
-    }
+    };
+    TriodeStage stage_1, stage_2;
 
 
     void Reset()
@@ -4780,6 +5054,8 @@ struct MacroTubeProcessor
         os.Reset();
         plate_bump.Reset();
         plate_bump.SetBandpass(180.0f, 0.70f, SAMPLE_RATE*4.0f);
+        stage_1.Reset();
+        stage_2.Reset();
 
         previous_input = 0.0f;
         pre_lp_1 = pre_lp_2 = 0.0f;
@@ -4804,6 +5080,7 @@ struct MacroTubeProcessor
             couple_out_x = couple_out_y = 0.0f;
             block_1 = block_2 = 0.0f;
             post_lp_1 = post_lp_2 = 0.0f;
+            stage_1.Reset(); stage_2.Reset();
             os.Push(pre_lp_2);os.ClearOutput();
             plate_bump.Process(0.0f);
             return 0.0f;
@@ -4828,7 +5105,7 @@ struct MacroTubeProcessor
 
             /* Stage 1, with its bias dragged down by grid current. */
             float bias_1 = TUBE_STAGE1_BIAS - block_1 * TUBE_BLOCKING_DEPTH;
-            float s1 = Triode(x, bias_1);
+            float s1 = stage_1.Process(x, bias_1);
 
             float grid_current_1 = fmaxf(0.0f, x + bias_1);
             block_1 +=
@@ -4842,7 +5119,7 @@ struct MacroTubeProcessor
             float x2 = (s1 - couple_mid) * TUBE_INTERSTAGE_GAIN;
 
             float bias_2 = TUBE_STAGE2_BIAS - block_2 * TUBE_BLOCKING_DEPTH;
-            float s2 = Triode(x2, bias_2);
+            float s2 = stage_2.Process(x2, bias_2);
 
             float grid_current_2 = fmaxf(0.0f, x2 + bias_2);
             block_2 +=
@@ -4890,9 +5167,12 @@ struct MacroCharacterProcessor
     uint8_t desired_model = 0;
     float transition_gain = 1.0f;
 
+    // A blow-up guard only. It was 8.0, which three full BPF bands on a
+    // sustained note exceed (~20): those samples then swapped the blend for
+    // the raw dry input, a hard discontinuity the old base-rate ceiling hid.
     static bool AudioValueSafe(float x)
     {
-        return (x == x) && fabsf(x) < 8.0f;
+        return (x == x) && fabsf(x) < 64.0f;
     }
 
     void PrepareMackie() { mackie.Reset(); }
@@ -4906,7 +5186,13 @@ struct MacroCharacterProcessor
         tube.Reset(); tube_alignment.Reset(24);
         tube_return_dc_state = 0.0f; tube_fundamental_notch.Reset();
     }
-    void PrepareRat(){rat.Reset();rat_alignment.Reset();}
+    bool rat_idle = false;
+    void PrepareRat()
+    {
+        rat.Reset();rat.SetSampleRate(SAMPLE_RATE);rat_knee.Reset();
+        rat_oversampling.ClearOutput();
+        rat_alignment.Reset(48-24);
+    }
     // Track the settled kick fundamental so the Tube return leaves it to
     // the clean kick (called on every kick trigger).
     void SetFundamental(float hz)
@@ -4987,17 +5273,38 @@ struct MacroCharacterProcessor
         {
             float target = character_shed_active ? 0.0f : Clamp01Added(macro_rat_amount);
             rat_amount_smoothed = SmoothAmount(rat_amount_smoothed,target);
-            if(rat_amount_smoothed<=CHARACTER_HEAVY_PROCESS_EPSILON){
-                rat_amount_smoothed=0.f;rat.Process(input,0.f,SAMPLE_RATE);return input;
+            // Bypass only once the smoother AND the knob are at zero: one
+            // smoothing step from zero is below epsilon for any amount under
+            // ~43%, so testing the smoother alone never let low amounts in.
+            if(rat_amount_smoothed<=CHARACTER_HEAVY_PROCESS_EPSILON &&
+               target<=CHARACTER_HEAVY_PROCESS_EPSILON){
+                rat_amount_smoothed=0.f;
+                rat_oversampling.Push(input); // keep the interpolator primed
+                if(!rat_idle){PrepareRat();rat_idle=true;}
+                return input;
             }
-            float wet=rat.Process(input,rat_amount_smoothed,SAMPLE_RATE);
-            wet=rat_alignment.Process(wet);
+            // The diode clipper runs inside the same 4x polyphase island as
+            // the Mackie and Tube (97-tap 21 kHz Kaiser up and down) with an
+            // antiderivative anti-aliased knee. Process()'s interpolated
+            // substeps had no decimation filter: a 1.9 kHz tone at full
+            // amount aliased at -36 dB. Round trip 24 + pad 24 = the dry 48.
+            rat_idle=false;
+            const float drive=RatDistortion::Drive(rat_amount_smoothed);
+            rat_oversampling.Push(input);
+            float decimated=0.f;
+            for(int phase=0;phase<4;++phase){
+                const float y=rat_oversampling.Downsample(
+                    rat.ProcessOversampled(rat_oversampling.Upsample(phase),drive,rat_knee),phase==0);
+                if(phase==0)decimated=y;
+            }
+            float wet=rat_alignment.Process(decimated);
             return AudioValueSafe(wet)?wet:input;
         }
 
         float target = character_shed_active ? 0.0f : Clamp01Added(macro_mackie_amount);
         mackie_amount_smoothed = SmoothAmount(mackie_amount_smoothed, target);
-        if(mackie_amount_smoothed <= CHARACTER_HEAVY_PROCESS_EPSILON)
+        if(mackie_amount_smoothed <= CHARACTER_HEAVY_PROCESS_EPSILON &&
+           target <= CHARACTER_HEAVY_PROCESS_EPSILON)
         {
             mackie_amount_smoothed = 0.0f;
             mackie.Idle(input);
@@ -7814,11 +8121,6 @@ static void AudioCallback(
     static float tail_start_smooth = 64.0f / 127.0f;
     static float tail_enable_smooth = 0.0f;
     static float tail_pump_smooth = 1.0f;
-    static float compressor_amount_smooth = 0.0f;
-    static float compressor_mix = 0.0f;
-    static float compressor_input_level = 0.0f;
-    static float compressor_output_level = 0.0f;
-    static float compressor_makeup = 1.0f;
     static float raw_bpf_gain_smooth = 0.70f;
     if(external_kick_mode_target && !raw_was_external)
     {
@@ -8156,40 +8458,16 @@ static void AudioCallback(
             kick_overlay_hpf_x1 = kick_overlay_hpf_y1 = 0.f;
         }
         output_sample += overlay_high;
-        // Optional end-of-kick tanh compressor. Its tracked makeup ratio
-        // keeps average level close to the clean, click-safe bypass.
-        // Keep the detector/makeup estimate warm while bypassed, so toggling
-        // K3 does not expose an uncompensated first hit.
-        const float comp_amount_target = Clamp01Added(kick_comp_amount);
-        compressor_amount_smooth +=
-            (comp_amount_target - compressor_amount_smooth) * 0.001f;
-        const float comp_target = kick_comp_enabled && comp_amount_target > 0.001f
-            ? 1.0f : 0.0f;
-        compressor_mix += (comp_target - compressor_mix) * 0.002f;
-        if(compressor_mix > 0.0001f || comp_amount_target > 0.001f)
-        {
-            const float comp_drive = 1.0f + 8.0f * compressor_amount_smooth;
-            const float compressed = tanhf(output_sample * comp_drive);
-            const float abs_input = fabsf(output_sample);
-            const float abs_output = fabsf(compressed);
-            const float in_coeff = abs_input > compressor_input_level ? 0.0069f : 0.000208f;
-            const float out_coeff = abs_output > compressor_output_level ? 0.0069f : 0.000208f;
-            compressor_input_level += (abs_input - compressor_input_level) * in_coeff;
-            compressor_output_level += (abs_output - compressor_output_level) * out_coeff;
-            float makeup_target = 1.0f;
-            if(compressor_amount_smooth > 0.001f && compressor_output_level > 0.0001f)
-                makeup_target = ClampAdded(compressor_input_level / compressor_output_level, 0.25f, 4.0f);
-            compressor_makeup += (makeup_target - compressor_makeup) * 0.005f;
-            if(compressor_mix > 0.0f)
-                output_sample += (compressed * compressor_makeup - output_sample) * compressor_mix;
-        }
-        else
-            compressor_makeup += (1.0f - compressor_makeup) * 0.001f;
-        // EXT IN remains a live passthrough when EXT KICK is off. Its pump is
-        // the same clocked sidechain, but no kick-only FX touches this lane.
+        // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim,
+        // EXT IN, line gain, then the 4x limiter/ceiling. EXT IN remains a
+        // live passthrough when EXT KICK is off; its pump is the same clocked
+        // sidechain, but no kick-only FX or the compressor touches it.
+        output_sample = kick_bus_compressor.Process(output_sample,
+            kick_comp_amount, kick_comp_enabled);
+        output_sample *= OUTPUT_KICK_TRIM;
         output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
-        output_sample = OutputCeiling(output_sample);
+        output_sample = output_limiter.Process(output_sample);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
         out[KICK_OUTPUT_CHANNEL][i] = output_sample;
         out[EXTERNAL_OUTPUT_CHANNEL][i] = output_sample;
@@ -8761,7 +9039,10 @@ static void ResetAudioDspState()
 
     macro_bpf_bank.Reset();
     clean_alignment.Reset();
+    rat_oversampling.Reset();
     macro_character_processor.Reset();
+    kick_bus_compressor.Reset();
+    output_limiter.Reset();
     kick_reverb.Reset();
     external_reverb.Reset(true);
     external_pitch_fx.Reset();
