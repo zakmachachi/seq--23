@@ -347,7 +347,7 @@ The matrix is row-major (`idx = row × 6 + col`). Verified assignments:
 | Index | Button |
 |---|---|
 | 0–15 | Step buttons 1–16 |
-| 16 | Page (Pages menu + transport/perf modifier) |
+| 16 | Page (edit page; Function + Page = page count) |
 | 17 | Fill (performance) |
 | 18 | Menu 1 — Notes (Generative) |
 | 19 | Menu 2 — Analog Outs (CV) |
@@ -375,10 +375,10 @@ If a physical button doesn't behave as expected, send `t` over serial to enter s
 
 - **Step LEDs (0–15):** show the selected channel's pattern on the current edit page. Active steps in the channel hue, dim hint when off, white playhead, fill-only steps a steady dim green.
 - **Channel LEDs (23–29):** selected channel **green** (or **yellow** if it's muted); every other unmuted channel **red**; muted channels **off**. (Replaces the on-screen channel-number tabs.)
-- **Menu / modifier LEDs (16–22):** the active menu's button lights up (the Page LED lights in the Pages menu); the Fill and Function LEDs light while held.
+- **Menu / modifier LEDs (16–22):** the active menu's button lights up; the Fill and Function LEDs light while held. The **Page LED** is dark on a one-page channel; on a multi-page channel its colour names the page being edited (1 white, 2 cyan, 3 amber, 4 magenta).
+- **Page map:** for a moment after a Page tap, Function + Page or Function + step 1–4, step LEDs 1–4 show the channel's pages: the edit page white, other enabled pages in the channel hue, disabled pages dark.
 - **Paused hint:** when stopped, the **Function** and **Menu 4** LEDs slow-pulse white to show the Play combo.
 - **Slide-all (Function + Fill):** the whole chain ripples as a dark-purple wave.
-- **Accent-all (Function + Page):** the whole chain flashes red.
 
 ---
 
@@ -414,7 +414,7 @@ Default MIDI Out mapping at first boot: `CH1 → MIDI ch 1`, `CH2 → ch 2`, …
 
 ## Step editing
 
-Step buttons toggle the active channel's pattern on the current edit page in every menu (including the Pages menu). While a step is **held**:
+Step buttons toggle the active channel's pattern on the current edit page in every menu. While a step is **held**:
 
 - **Tap Function** — cycle that step's Fill state (`NORMAL → FILL-ONLY`). Fill-only steps trigger only while the Fill button is held. Splash shows `STEP n FILL`.
 - **Turn a pot (Notes page)** — write a **P-Lock** for that step (see below).
@@ -440,7 +440,7 @@ P-Locked steps keep their values until the channel is regenerated (Pot 2 button)
 
 ## Menus
 
-Five menus. Menu 1–4 are the matrix menu buttons; the Pages menu is opened with the Page button. On boot the unit starts on the **Notes** page.
+Four menus, on the matrix menu buttons (pages live on the Page button, see **Pages** below). On boot the unit starts on the **Notes** page.
 
 ### Menu 1 — Notes (Generative)
 Per-channel generative note engine. The six pots are laid out in two rows of three to line up physically with the encoders:
@@ -455,7 +455,7 @@ Per-channel generative note engine. The six pots are laid out in two rows of thr
 | Pot 6 | Channel velocity 0–127 | Toggle **random velocity** (per note, ± 27) |
 
 - **Function + Pot 3 (encoder 3) = contour bias** (−100…+100): clockwise biases new generations toward **ascending** motion, anti-clockwise toward **descending**; the harder you turn, the more consistently mono-directional. Shown as a growing up/down arrow on screen 2.
-- **Mutate** (Pot 3 press) only changes a step that is actually being triggered (honours machine overlays, skips anti-fill steps).
+- **Mutate** (Pot 3 press) only changes a step that is actually being triggered (honours machine overlays, skips anti-fill steps). On a multi-page channel it can change any sounding step on any enabled page, never a disabled one.
 - `R` next to GATE / VEL on screen indicates random gate / random velocity is on.
 
 **Screen 2:** a piano-roll of the channel's notes — block height = pitch, width = note length (clipped to the next note). It follows the page that's **playing** on multi-page channels, and shows the contour-bias arrow on the right.
@@ -500,24 +500,22 @@ Machines:
 
 **Screen 2:** machine icon + name + a density fill bar (one segment per pool slot). OLED grid marks: `+` = force-on, line through cell = force-off, faint dot = machine wanted it on but you overrode it off. User P-Lock ratchets (Step Visualizer) merge with machine ratchets — the larger wins.
 
-### Pages menu — Page button
-Digitakt-style **1–4 pages per channel** plus per-channel pattern length and a rate multiplier.
+### Pages — Page button
+Each channel has **1–4 pages** of 16 steps and plays its own pages in order (1 → last → 1 …), whatever the other channels use.
 
 | Control | Action |
 |---|---|
-| Tap **Page** | Open the Pages menu; tap again to cycle the page being edited |
-| Pot 1 (rotate) | Pattern length in pages (1–4) |
-| Pot 1 (button) | Toggle Global / Channel scope (Global broadcasts length/step changes to all channels) |
-| Pot 2 (rotate) | Pattern step count (1–16) |
-| Pot 3 (rotate) | Rate multiplier 0.25×/0.5×/1×/2×/4× (smoothly ramped) |
-| Pot 3 (button) | Reset rate to 1× |
-| Pot 6 (button) | Global reset — every channel back to 1 page / 16 steps |
-| **Step button (1–16)** | Toggle that step (edit the pattern from the Pages menu) |
-| **Function + step 1–4** | Jump straight to that page (auto-extends page count) |
+| **Function + Page** | Cycle the selected channel's page count 1 → 2 → 3 → 4 → 1 (applied when Page is released; if Fill joins in it is the clear combo instead and the count is left alone) |
+| Tap **Page** | Step the page being edited through the channel's enabled pages |
+| **Function + step 1–4** | Jump to that page, if the channel already has it. Not on the KICK channel (its pads), not over a Trigger Machines overlay edit, and FUNCTION + step 1–3 keep their record roles first (commit, loop, clear locks) |
 
-Growing the page count duplicates page 1 into the new slots so new pages aren't empty.
+A splash shows the channel and its pages (edit page filled).
 
----
+**Adding pages** copies page 1 into the new pages, so the pattern sounds the same until you generate or mutate. **Removing pages** only disables them.
+
+**Generating with pages (motif).** Every note generator writes page 1 as before and builds the other enabled pages from it: each step copies page 1, and a few are changed — a different note from the same scale and spread, or less often a re-rolled slide. Changes cluster in the **last quarter** of the pattern: the last 8 steps of page 2 with 2 pages, the last 12 of page 3 with 3, all of page 4 with 4 (about 60 % of those steps change, about 6 % elsewhere). One page is generated freely, as before. This covers Notes generate / regenerate / scale changes, random slide, and the KICK machine's note spread. Disabled pages are never touched.
+
+The old Pages menu (Pattern length, rate, Global/Channel scope) is gone; a saved pattern length still loads and plays.
 
 ## Modifier combos cheat-sheet
 
@@ -528,7 +526,8 @@ Growing the page count duplicates page 1 into the new slots so new pages aren't 
 | **Function + Pot 3 turn** (Notes) | Melodic contour bias (ascending / descending) |
 | **Function + CHn** | Mute / unmute channel n |
 | **Function + Fill** (held) | Slide-all on the active channel (purple LED wave) |
-| **Function + Page** (held) | Accent-all on the active channel (red LED flash) |
+| **Function + Page** | Cycle the selected channel's page count 1 → 2 → 3 → 4 → 1 |
+| **Function + step 1–4** | Jump to that page (enabled pages only) |
 | **Function + Page + Fill** (held 1 s) | Clear the active channel |
 | **Function × 5 (taps)** | Save patch to EEPROM |
 | **Function tap with step held** | Toggle that step's Fill state |
@@ -603,6 +602,7 @@ You'll also see live MIDI logs in the monitor: `NOTE_ON …`, `NOTE_OFF …`, `T
 | `MUTE` / `ON` (bordered) | Function + CHn | 600 ms |
 | `STEP n FILL/NORM` (bordered) | Function tap with step held | 700 ms |
 | `CLEAR CH n` (inverted) | Function + Page + Fill (1 s hold) | 700 ms |
+| `CH n` + page boxes (bordered) | Function + Page, Page tap, Function + step 1–4 | 800 ms |
 | `SAVED!` (large text) | Function × 5 taps | 600 ms |
 
 ---
@@ -616,7 +616,7 @@ You'll also see live MIDI logs in the monitor: `NOTE_ON …`, `NOTE_OFF …`, `T
 - Gate length: 1/16
 - Scale (when gen mode enabled): Major
 - Trigger machine: OFF
-- Pages: 1 page, 16 steps, 1× rate
+- Pages: 1 page, 16 steps
 - Boots into the Notes page
 
 ---

@@ -46,7 +46,7 @@ static uint8_t midiStepTickCounter = 0; // counts MIDI clock ticks toward a 16th
 
 // No special auto-channel mapping: send notes on per-track channels by default
 
-// Rate multiplier slots for Pages menu Pot 3
+// Rate multiplier slots (no UI since the Pages menu went; stays at 1x)
 const float SimpleSequencer::RATE_VALUES[SimpleSequencer::RATE_COUNT] = {
   0.25f, 0.5f, 1.0f, 2.0f, 4.0f
 };
@@ -692,10 +692,11 @@ void SimpleSequencer::loop(){
   bool fillNow  = isFillHeld();
   bool pageHeld = (MATRIX_BTN_PAGE_INDEX < MATRIX_KEYS) && matrixState[MATRIX_BTN_PAGE_INDEX];
   // Plain Fill = global fill performance (unchanged). Function+Fill = slide-all
-  // and Function+Page = accent-all, both on the active channel only.
+  // on the active channel. Function+Page cycles the page count on release;
+  // Fill joining in makes it the clear combo below, so the cycle is dropped.
   fillModeActive = fillNow && !fnHeld;
   slideAllHold   = fillNow && fnHeld;
-  accentAllHold  = pageHeld && fnHeld;
+  if (pageHeld && fillNow) pageCyclePending = false;
   // CV mode submenu lives only while Function is held; releasing FN returns to
   // the normal Analog view.
   if (!fnHeld && cvSubmenu) cvSubmenu = false;
@@ -1128,31 +1129,21 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     return;
   }
 
-  // --- Page button: enter Pages menu, or cycle pages while inside it ---
-  // Function + Page is reserved for transport (Start/Stop) and handled
-  // elsewhere — only act on a plain tap.
+  // --- Page button ---
+  // Plain tap: step the selected channel's edit page through its enabled
+  // pages. Function + Page: cycle that channel's page count 1..4, applied on
+  // release so Function + Page + Fill (clear track) never changes it.
   if (i == MATRIX_BTN_PAGE_INDEX){
-    if (!isFunctionHeld()){
-      lastPageBtnMs = millis();
-      if (activeMenu != 5){
-        activeMenu = 5;
-        heldStep = -1; focusEncoder = 0;
-        Serial.println("PAGE -> activeMenu=5 (Pages)");
-      } else {
-        // Already inside Pages: each tap cycles the page being edited.
-        // In Global mode this advances globalPage (affects all channels);
-        // in Channel mode it advances editPage[selectedChannel] only.
-        if (pageEditGlobal){
-          globalPage = (uint8_t)((globalPage + 1) % MAX_PAGES);
-          Serial.print("PAGE tap -> globalPage="); Serial.println(globalPage + 1);
-        } else {
-          uint8_t ch = selectedChannel;
-          uint8_t np = numPages[ch] > 0 ? numPages[ch] : 1;
-          editPage[ch] = (uint8_t)((editPage[ch] + 1) % np);
-          Serial.print("PAGE tap CH"); Serial.print(ch+1);
-          Serial.print(" editPage="); Serial.println(editPage[ch] + 1);
-        }
-      }
+    lastPageBtnMs = millis();
+    if (isFunctionHeld()){
+      pageCyclePending = !isFillHeld();
+    } else {
+      pageCyclePending = false;
+      uint8_t ch = selectedChannel;
+      editPage[ch] = motifpages::nextEditPage(editPage[ch], numPages[ch]);
+      showPageOverlay(ch, false);
+      Serial.print("PAGE tap CH"); Serial.print(ch+1);
+      Serial.print(" editPage="); Serial.println(editPage[ch] + 1);
     }
     return;
   }
@@ -1178,12 +1169,11 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     return;
   }
   if (i == MATRIX_BTN_MENU3_INDEX){
-    // Function opens Pages here. Menu 4 would have been the natural home but
-    // Function + Menu 4 is already the transport combo.
-    activeMenu = isFunctionHeld() ? 5 : 2;  // Pages, else Euclid
+    // With or without Function: the Pages menu is gone (pages live on the
+    // Page button now).
+    activeMenu = 2;  // Euclid
     heldStep = -1; focusEncoder = 0;
-    Serial.println(activeMenu == 5 ? "FN+MENU3 -> activeMenu=5 (Pages)"
-                                   : "MENU3 -> activeMenu=2 (Euclid)");
+    Serial.println("MENU3 -> activeMenu=2 (Euclid)");
     return;
   }
   if (i == MATRIX_BTN_MENU4_INDEX){
@@ -1257,19 +1247,6 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
 
   // --- Step buttons 0-15 only ---
   if (i < NUM_STEPS){
-    // Pages mode: Function + step 1..4 jumps straight to that page
-    // (auto-extending numPages if needed). A plain step press falls through to
-    // the normal toggle below so you can edit the pattern from the Pages menu.
-    if (activeMenu == 5 && isFunctionHeld() && i < MAX_PAGES){
-      uint8_t target = (uint8_t)i;
-      if (target >= numPages[selectedChannel]){
-        growPagesAndDuplicate(selectedChannel, (uint8_t)(target + 1));
-      }
-      editPage[selectedChannel] = target;
-      Serial.print("CH"); Serial.print(selectedChannel+1);
-      Serial.print(" goto page "); Serial.println(target+1);
-      return;
-    }
     // Function + step 1 commits the provisional edit so releasing Function
     // keeps it. Only claimed while an edit is actually armed, so Function +
     // step keeps cycling overlays on the Trigger Machines page.
@@ -1304,6 +1281,20 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
         clearNotesLanes(selectedChannel);
       }
       pendingToggle[i] = false;
+      return;
+    }
+    // Function + step 1..4 jumps to that page when the channel already has
+    // it (no auto-grow; Function + Page adds pages). Only after the record
+    // controls above have passed on it, never on the kick pads, and not over
+    // the Trigger Machines overlay edit. Single-page channels keep the toggle.
+    if (isFunctionHeld() && i < numPages[selectedChannel] && numPages[selectedChannel] > 1
+        && !isKickChannel(selectedChannel)
+        && !(activeMenu == 4 && trigMachine[selectedChannel] != TM_OFF)){
+      editPage[selectedChannel] = (uint8_t)i;
+      pendingToggle[i] = false;
+      showPageOverlay(selectedChannel, false);
+      Serial.print("CH"); Serial.print(selectedChannel+1);
+      Serial.print(" goto page "); Serial.println(i+1);
       return;
     }
     if (activeMenu == 4 && trigMachine[selectedChannel] != TM_OFF){
@@ -1379,6 +1370,11 @@ void SimpleSequencer::onKeyRelease(uint8_t row, uint8_t col){
       heldChannel = -1;
       break;
     }
+  }
+  // Function + Page: the page count changes on release (see onKeyPress).
+  if (i == MATRIX_BTN_PAGE_INDEX && pageCyclePending){
+    pageCyclePending = false;
+    if (!isFillHeld()) cyclePageCount(selectedChannel);
   }
   if (i >= NUM_STEPS){
     if (heldStep == (int8_t)i) heldStep = -1;
@@ -1611,34 +1607,6 @@ void SimpleSequencer::onPotButtonPress(uint8_t pot){
     }
     return;
   }
-  if (activeMenu == 5){
-    if (pot == 0){
-      // Pages mode: Pot 1 button toggles Global / Channel page-edit focus.
-      pageEditGlobal = !pageEditGlobal;
-      Serial.print("PAGES mode="); Serial.println(pageEditGlobal ? "GLOBAL" : "CHANNEL");
-    } else if (pot == 2){
-      // Pages mode: Pot 3 button resets rate back to 1x, smoothly ramped.
-      rateIdx = 2; // 1.0x slot
-      rateTarget = RATE_VALUES[rateIdx];
-      rateRampFrom = rateCurrent;
-      rateRampStartMs = millis();
-      rateRamping = (fabsf(rateCurrent - rateTarget) > 0.0005f);
-      Serial.println("RATE -> 1.0x (ramp)");
-    } else if (pot == 5){
-      // Pages mode: Pot 6 button = global reset.
-      // Every channel back to 1 page / 16 steps, edit cursor and globalPage
-      // back to page 1. Step contents are left intact (only the structural
-      // length parameters are reset).
-      for (uint8_t c = 0; c < NUM_CHANNELS; c++){
-        numPages[c] = 1;
-        numSteps[c] = NUM_STEPS;
-        editPage[c] = 0;
-      }
-      globalPage = 0;
-      Serial.println("PAGES global reset -> 1 page, 16 steps");
-    }
-    return;
-  }
   if (activeMenu == 4 && pot == 3 && isKickChannel(selectedChannel)){
     // Kick machine page: Pot 4 button cycles random BPF through its intensity
     // and span settings and back to off. Re-seed so the new setting is heard
@@ -1668,17 +1636,18 @@ void SimpleSequencer::onPotButtonPress(uint8_t pot){
         if (lastScaleMode[ch] == 0) lastScaleMode[ch] = 1; // safety: fall back to Major
         euclidScaleMode[ch] = lastScaleMode[ch];
         // First-time helper: if the user has no rhythm set on this channel
-        // (no manual steps and Euclid off), enable all 16 so they hear
-        // something immediately. Otherwise respect their existing pattern.
+        // (no manual steps on any enabled page and Euclid off), enable every
+        // enabled step so they hear something immediately. Otherwise respect
+        // their existing pattern.
         if (!euclidEnabled[ch]){
           bool anyActive = false;
-          uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
-          for (uint8_t s = 0; s < NUM_STEPS; s++){
-            if (steps[ch][base + s]){ anyActive = true; break; }
+          const uint16_t enabled = motifpages::enabledSteps(numPages[ch]);
+          for (uint16_t s = 0; s < enabled; s++){
+            if (steps[ch][s]){ anyActive = true; break; }
           }
           if (!anyActive){
-            for (uint8_t s = 0; s < NUM_STEPS; s++){
-              steps[ch][base + s] = true;
+            for (uint16_t s = 0; s < enabled; s++){
+              steps[ch][s] = true;
             }
           }
         }
@@ -1724,8 +1693,8 @@ void SimpleSequencer::onPotButtonPress(uint8_t pot){
       randomSlideEnabled[ch] = !randomSlideEnabled[ch];
       if (randomSlideEnabled[ch]) rerollSlides(ch);
       else {
-        uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
-        for (uint8_t s = 0; s < NUM_STEPS; s++) stepSlide[ch][base + s] = false;
+        const uint16_t enabled = motifpages::enabledSteps(numPages[ch]);
+        for (uint16_t s = 0; s < enabled; s++) stepSlide[ch][s] = false;
       }
       Serial.print("RND SLIDE CH"); Serial.print(ch+1);
       Serial.print(randomSlideEnabled[ch] ? " ON " : " OFF ");
@@ -2068,12 +2037,13 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
         // value is never consulted at play time. Nudge the steps by the same
         // delta rather than flattening them, which used to wipe p-locks.
         int applied = (int)noteLenIdx[ch] - prev;
+        // Every enabled page: generation writes them all.
         if (applied != 0 && euclidScaleMode[ch] != 0){
-          uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
-          for (uint8_t s = 0; s < NUM_STEPS; s++){
-            if (noteLen[ch][base + s] == 255) continue;
-            noteLen[ch][base + s] = (uint8_t)constrain(
-              (int)noteLen[ch][base + s] + applied, 0, (int)NOTE_LEN_COUNT - 1);
+          const uint16_t enabled = motifpages::enabledSteps(numPages[ch]);
+          for (uint16_t s = 0; s < enabled; s++){
+            if (noteLen[ch][s] == 255) continue;
+            noteLen[ch][s] = (uint8_t)constrain(
+              (int)noteLen[ch][s] + applied, 0, (int)NOTE_LEN_COUNT - 1);
           }
         }
         Serial.print("GATE CH"); Serial.print(ch+1);
@@ -2089,90 +2059,15 @@ void SimpleSequencer::handlePotRotation(uint8_t pot, int ticks){
         // Offsetting keeps the generated spread and any deliberate p-locks.
         int applied = (int)channelVelocity[ch] - prev;
         if (applied != 0 && euclidScaleMode[ch] != 0){
-          uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
-          for (uint8_t s = 0; s < NUM_STEPS; s++){
-            if (stepVelocity[ch][base + s] == 255) continue;
-            stepVelocity[ch][base + s] = (uint8_t)constrain(
-              (int)stepVelocity[ch][base + s] + applied, 0, 127);
+          const uint16_t enabled = motifpages::enabledSteps(numPages[ch]);
+          for (uint16_t s = 0; s < enabled; s++){
+            if (stepVelocity[ch][s] == 255) continue;
+            stepVelocity[ch][s] = (uint8_t)constrain(
+              (int)stepVelocity[ch][s] + applied, 0, 127);
           }
         }
         Serial.print("VEL="); Serial.println(channelVelocity[ch]);
         break;
-      }
-    }
-    return;
-  }
-
-  // --- Menu 5: Pages mode ---
-  if (activeMenu == 5){
-    uint8_t ch = selectedChannel;
-    if (pot == 0){
-      // Pot 1: pattern length in pages. In Global mode the dialled value is
-      // broadcast to every channel so all tracks share the same length;
-      // in Channel mode only the selected channel changes.
-      // Use the Page button tap to navigate the edit page within numPages.
-      if (pageEditGlobal){
-        int v = (int)numPages[ch] + ticks;
-        if (v < 1) v = 1;
-        if (v > MAX_PAGES) v = MAX_PAGES;
-        uint8_t target = (uint8_t)v;
-        for (uint8_t c = 0; c < NUM_CHANNELS; c++){
-          if (target > numPages[c]){
-            growPagesAndDuplicate(c, target);
-          } else if (target < numPages[c]){
-            numPages[c] = target;
-          }
-          if (editPage[c] >= numPages[c]){
-            editPage[c] = (uint8_t)(numPages[c] - 1);
-          }
-        }
-        if (globalPage >= target) globalPage = (uint8_t)(target - 1);
-        Serial.print("GLOBAL numPages="); Serial.println(target);
-      } else {
-        // Channel mode: Pot 1 sets the selected channel's pattern length only.
-        int v = (int)numPages[ch] + ticks;
-        if (v < 1) v = 1;
-        if (v > MAX_PAGES) v = MAX_PAGES;
-        uint8_t target = (uint8_t)v;
-        if (target > numPages[ch]){
-          growPagesAndDuplicate(ch, target);
-        } else if (target < numPages[ch]){
-          numPages[ch] = target;
-        }
-        if (editPage[ch] >= numPages[ch]){
-          editPage[ch] = (uint8_t)(numPages[ch] - 1);
-        }
-        Serial.print("CH"); Serial.print(ch+1);
-        Serial.print(" numPages="); Serial.println(numPages[ch]);
-      }
-    } else if (pot == 1){
-      // Pot 2: pattern step count (1..NUM_STEPS).
-      // Global mode broadcasts to all channels; Channel mode targets only
-      // the active channel.
-      int v = (int)numSteps[ch] + ticks;
-      if (v < 1) v = 1;
-      if (v > NUM_STEPS) v = NUM_STEPS;
-      uint8_t target = (uint8_t)v;
-      if (pageEditGlobal){
-        for (uint8_t c = 0; c < NUM_CHANNELS; c++) numSteps[c] = target;
-        Serial.print("GLOBAL numSteps="); Serial.println(target);
-      } else {
-        numSteps[ch] = target;
-        Serial.print("CH"); Serial.print(ch+1);
-        Serial.print(" numSteps="); Serial.println(target);
-      }
-    } else if (pot == 2){
-      // Pot 3: rate multiplier (0.25/0.5/1/2/4x). Smoothly ramp to new target.
-      int v = (int)rateIdx + ticks;
-      if (v < 0) v = 0;
-      if (v >= (int)RATE_COUNT) v = RATE_COUNT - 1;
-      if ((uint8_t)v != rateIdx){
-        rateIdx = (uint8_t)v;
-        rateTarget = RATE_VALUES[rateIdx];
-        rateRampFrom = rateCurrent;
-        rateRampStartMs = millis();
-        rateRamping = (fabsf(rateCurrent - rateTarget) > 0.0005f);
-        Serial.print("RATE="); Serial.print(rateTarget, 2); Serial.println("x");
       }
     }
     return;
@@ -2694,6 +2589,11 @@ void SimpleSequencer::rerollKickBpf(uint8_t ch){
   }
 }
 
+// Arduino RNG in the shape motifpages wants: uniform in [0, n).
+static uint32_t motifRandom(uint32_t n){
+  return n ? (uint32_t)random(0, (long)n) : 0u;
+}
+
 void SimpleSequencer::regenerateMachinePattern(uint8_t ch){
   uint8_t m = trigMachine[ch];
   uint8_t shift = trigShift[ch] % NUM_STEPS;
@@ -2771,10 +2671,10 @@ void SimpleSequencer::regenerateMachinePattern(uint8_t ch){
   if (m == TM_KICK){
     uint8_t spread = kickNoteSpread[ch] > 5 ? 5 : kickNoteSpread[ch];
     uint8_t ratProb = kickRatchetProb[ch] > 100 ? 100 : kickRatchetProb[ch];
-    // Pitch overrides go on the current play page (whichever page will play
-    // next at this index). machineRatchet stays a 16-cell live array.
+    // Pitch overrides go on page 1; further enabled pages follow it as a
+    // motif below. machineRatchet stays a 16-cell live array.
     for (uint8_t s = 0; s < NUM_STEPS; s++){
-      uint16_t pI = playIdx(ch, s);
+      uint16_t pI = s;
       if (!machinePattern[ch][s]){
         pitch[ch][pI] = 255;
         continue;
@@ -2805,6 +2705,20 @@ void SimpleSequencer::regenerateMachinePattern(uint8_t ch){
       // until the extras re-seed. triggerChannel() only replays these.
       machineKickBpf[ch][s] = rollKickBpf(ch, false);
     }
+    // Pages 2..N follow page 1's pitch overrides; an altered extra takes a
+    // different spread offset. The rhythm, ratchets and BPF rolls are
+    // page-agnostic (16 cells), so the note is all a page can vary here.
+    auto rng = motifRandom;
+    motifpages::derivePages(numPages[ch], rng,
+      [&](uint16_t dst, uint16_t src){ pitch[ch][dst] = pitch[ch][src]; },
+      [&](uint16_t idx, motifpages::Alteration){
+        if (spread < 2 || pitch[ch][idx] == 255) return;
+        const int cur = (int)pitch[ch][idx] - (int)channelPitch[ch];
+        int off = cur;
+        for (uint8_t tries = 0; tries < 8 && off == cur; tries++)
+          off = (int)random(1, (int)spread + 1);
+        pitch[ch][idx] = (uint8_t)constrain((int)channelPitch[ch] + off, 0, 127);
+      });
   }
 }
 
@@ -2854,12 +2768,13 @@ static uint8_t getScale(uint8_t mode, const uint8_t** outScale){
 }
 
 // Re-roll only the slide flags based on randomSlideProb. Leaves notes untouched.
-// Operates on the current edit page only. Slides cluster: after a slide step
-// the next-step probability is boosted by +50% (capped at 100%) to recreate
-// the 303-style consecutive-slide phrasing.
+// Page 1 is rolled as before; further enabled pages follow it as a motif
+// (motifpages::derivePages), an altered step re-rolling its slide. Slides
+// cluster: after a slide step the next-step probability is boosted by +50%
+// (capped at 100%) to recreate the 303-style consecutive-slide phrasing.
 void SimpleSequencer::rerollSlides(uint8_t ch){
   uint8_t prob = randomSlideProb[ch];
-  uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
+  uint16_t base = 0;
   bool prevSlide = false;
   for (uint8_t s = 0; s < NUM_STEPS; s++){
     int eff = (int)prob + (prevSlide ? 50 : 0);
@@ -2868,6 +2783,15 @@ void SimpleSequencer::rerollSlides(uint8_t ch){
     stepSlide[ch][base + s] = sl;
     prevSlide = sl;
   }
+  auto rng = motifRandom;
+  motifpages::derivePages(numPages[ch], rng,
+    [&](uint16_t dst, uint16_t src){ stepSlide[ch][dst] = stepSlide[ch][src]; },
+    [&](uint16_t idx, motifpages::Alteration){
+      const bool prev = (idx % NUM_STEPS) ? stepSlide[ch][idx - 1] : false;
+      int eff = (int)prob + (prev ? 50 : 0);
+      if (eff > 100) eff = 100;
+      stepSlide[ch][idx] = (random(0, eff > 0 ? 100 : 1) < eff);
+    });
 }
 
 // Transpose every per-step pitch ACROSS ALL PAGES by `semitones`. Root changes
@@ -2883,29 +2807,65 @@ void SimpleSequencer::transposeChannelNotes(uint8_t ch, int semitones){
 
 void SimpleSequencer::duplicatePageContent(uint8_t ch, uint8_t srcPg, uint8_t dstPg){
   if (srcPg >= MAX_PAGES || dstPg >= MAX_PAGES || srcPg == dstPg) return;
-  uint16_t sb = (uint16_t)srcPg * NUM_STEPS;
-  uint16_t db = (uint16_t)dstPg * NUM_STEPS;
-  for (uint8_t s = 0; s < NUM_STEPS; s++){
-    steps[ch][db + s]            = steps[ch][sb + s];
-    pitch[ch][db + s]            = pitch[ch][sb + s];
-    noteLen[ch][db + s]          = noteLen[ch][sb + s];
-    stepRatchet[ch][db + s]      = stepRatchet[ch][sb + s];
-    stepVelocity[ch][db + s]     = stepVelocity[ch][sb + s];
-    stepSlide[ch][db + s]        = stepSlide[ch][sb + s];
-    fillState[ch][db + s]        = fillState[ch][sb + s];
-    machineOverlay[ch][db + s]   = machineOverlay[ch][sb + s];
-    euclidPattern[ch][db + s]    = euclidPattern[ch][sb + s];
-  }
+  motifpages::copyPage(steps[ch],          srcPg, dstPg);
+  motifpages::copyPage(pitch[ch],          srcPg, dstPg);
+  motifpages::copyPage(noteLen[ch],        srcPg, dstPg);
+  motifpages::copyPage(stepRatchet[ch],    srcPg, dstPg);
+  motifpages::copyPage(stepVelocity[ch],   srcPg, dstPg);
+  motifpages::copyPage(stepSlide[ch],      srcPg, dstPg);
+  motifpages::copyPage(fillState[ch],      srcPg, dstPg);
+  motifpages::copyPage(machineOverlay[ch], srcPg, dstPg);
+  motifpages::copyPage(euclidPattern[ch],  srcPg, dstPg);
+  // Random velocity is baked per step too; copy it so the new page sounds
+  // the same as page 1 until something is generated or mutated.
+  motifpages::copyPage(bakedVelOffset[ch], srcPg, dstPg);
 }
 
 void SimpleSequencer::growPagesAndDuplicate(uint8_t ch, uint8_t target){
   if (target > MAX_PAGES) target = MAX_PAGES;
   if (target <= numPages[ch]) return;
   uint8_t oldN = numPages[ch];
-  for (uint8_t pg = oldN; pg < target; pg++){
-    duplicatePageContent(ch, 0, pg);
-  }
+  motifpages::growPages(oldN, target, [&](uint8_t src, uint8_t dst){
+    duplicatePageContent(ch, src, dst);
+  });
+  // A held Function edit or mutate audition reverts from its snapshot; give
+  // the snapshot the same new pages so a revert matches the duplicated steps.
+  growSnapshotPages(snapBack, ch, oldN, target);
+  growSnapshotPages(mutateSnap, ch, oldN, target);
   numPages[ch] = target;
+}
+
+void SimpleSequencer::growSnapshotPages(ChannelSnapshot& snap, uint8_t ch,
+                                        uint8_t oldPages, uint8_t newPages){
+  if (!snap.valid || snap.ch != ch) return;
+  motifpages::growPages(oldPages, newPages, [&](uint8_t src, uint8_t dst){
+    motifpages::copyPage(snap.pitch,    src, dst);
+    motifpages::copyPage(snap.noteLen,  src, dst);
+    motifpages::copyPage(snap.velocity, src, dst);
+    motifpages::copyPage(snap.slide,    src, dst);
+  });
+}
+
+// Function + Page (on release): 1 -> 2 -> 3 -> 4 -> 1 pages on this channel.
+// Growing duplicates page 1 into the new pages; shrinking only disables pages
+// (their contents stay in memory, unread, until the count grows over them
+// again, when they are re-seeded from page 1).
+void SimpleSequencer::cyclePageCount(uint8_t ch){
+  if (ch >= NUM_CHANNELS) return;
+  const uint8_t next = motifpages::nextPageCount(numPages[ch]);
+  if (next > numPages[ch]) growPagesAndDuplicate(ch, next);
+  else numPages[ch] = next;
+  editPage[ch] = motifpages::clampEditPage(editPage[ch], numPages[ch]);
+  showPageOverlay(ch, true);
+  Serial.print("CH"); Serial.print(ch + 1);
+  Serial.print(" pages="); Serial.println(numPages[ch]);
+}
+
+void SimpleSequencer::showPageOverlay(uint8_t ch, bool countChanged){
+  pageAnimCh = ch;
+  pageAnimCount = countChanged;
+  pageAnimEndMs = millis() + 800;
+  lastDisplayMillis = 0; // draw it on the next pass
 }
 
 void SimpleSequencer::randomizeEuclidMelody(uint8_t ch) {
@@ -2960,10 +2920,33 @@ void SimpleSequencer::randomizeEuclidMelody(uint8_t ch) {
   // the bias grows so a full sweep can run cleanly.
   int contour = contourBias[ch];
 
-  // Fill every active page with fresh notes (each page gets independent picks).
-  for (uint8_t pg = 0; pg < totalPages; pg++){
-    uint16_t base = (uint16_t)pg * NUM_STEPS;
-    // Slide clustering state — reset per page so a page can start fresh.
+  // Independent pick (no contour): exponential bias toward the root over
+  // valid[] with weight exp(-i/T), T = half the count, and a 35% chance of
+  // forcing the root so the tonic recurs often enough to anchor the phrase.
+  // Also the motif's "different in-scale note".
+  auto pickFree = [&]() -> uint8_t {
+    bool forceRoot = (random(0, 100) < ROOT_BIAS_PERCENT);
+    if (forceRoot || spread == 0 || nValid <= 1) return 0;
+    float T = (float)nValid * 0.5f;
+    float total = 0.0f;
+    float cum[64];
+    for (uint8_t i = 0; i < nValid; i++){
+      total += expf(-(float)i / T);
+      cum[i] = total;
+    }
+    float r = ((float)random(1, 1000001)) * (total / 1000000.0f);
+    uint8_t pick = nValid - 1;
+    for (uint8_t i = 0; i < nValid; i++){
+      if (r <= cum[i]){ pick = i; break; }
+    }
+    return pick;
+  };
+
+  // Page 1 gets fresh notes exactly as a single page always has; any further
+  // enabled pages are derived from it below as a motif.
+  {
+    uint16_t base = 0;
+    // Slide clustering state.
     bool prevSlide = false;
     // Contour walk position (scale-degree index into valid[]). Ascending bias
     // starts low and climbs; descending starts high and falls.
@@ -2991,23 +2974,7 @@ void SimpleSequencer::randomizeEuclidMelody(uint8_t ch) {
           pick = (uint8_t)cur;
         }
       } else {
-        bool forceRoot = (random(0, 100) < ROOT_BIAS_PERCENT);
-        if (forceRoot || spread == 0 || nValid <= 1){
-          pick = 0;
-        } else {
-          float T = (float)nValid * 0.5f;
-          float total = 0.0f;
-          float cum[64];
-          for (uint8_t i = 0; i < nValid; i++){
-            total += expf(-(float)i / T);
-            cum[i] = total;
-          }
-          float r = ((float)random(1, 1000001)) * (total / 1000000.0f);
-          pick = nValid - 1;
-          for (uint8_t i = 0; i < nValid; i++){
-            if (r <= cum[i]){ pick = i; break; }
-          }
-        }
+        pick = pickFree();
       }
       int note = (int)root + (int)valid[pick];
       pitch[ch][base + s] = (uint8_t)constrain(note, 0, 127);
@@ -3029,6 +2996,36 @@ void SimpleSequencer::randomizeEuclidMelody(uint8_t ch) {
       // mode only paints the pitches.
     }
   }
+
+  // Pages 2..N: copy page 1, then alter a few steps (many in the last-quarter
+  // zone). An alteration is a different note from the same scale, spread and
+  // root; otherwise (or when no other note exists) the slide is re-rolled
+  // the way the generator rolls it. Either way the velocity jitter is redrawn.
+  auto rng = motifRandom;
+  motifpages::derivePages(totalPages, rng,
+    [&](uint16_t dst, uint16_t src){
+      pitch[ch][dst]        = pitch[ch][src];
+      stepSlide[ch][dst]    = stepSlide[ch][src];
+      stepVelocity[ch][dst] = stepVelocity[ch][src];
+      noteLen[ch][dst]      = noteLen[ch][src];
+    },
+    [&](uint16_t idx, motifpages::Alteration kind){
+      bool noteChanged = false;
+      if (kind == motifpages::ALTER_NOTE && spread != 0 && nValid > 1){
+        for (uint8_t tries = 0; tries < 8 && !noteChanged; tries++){
+          uint8_t n = (uint8_t)constrain((int)root + (int)valid[pickFree()], 0, 127);
+          if (n != pitch[ch][idx]){ pitch[ch][idx] = n; noteChanged = true; }
+        }
+      }
+      if (!noteChanged){
+        const bool prev = (idx % NUM_STEPS) ? stepSlide[ch][idx - 1] : false;
+        int slideProb = (int)randomSlideProb[ch] + (prev ? 50 : 0);
+        if (slideProb > 100) slideProb = 100;
+        stepSlide[ch][idx] = slideProb > 0 ? (random(0, 100) < slideProb) : false;
+      }
+      int v = (int)channelVelocity[ch] + random(-10, 10);
+      stepVelocity[ch][idx] = (uint8_t)constrain(v, 0, 127);
+    });
 }
 
 // Pick one random active step on the current edit page and apply a single
@@ -3351,32 +3348,24 @@ void SimpleSequencer::restoreChannel(ChannelSnapshot& in){
 }
 
 void SimpleSequencer::mutatePattern(uint8_t ch){
-  uint16_t base = (uint16_t)editPage[ch] * NUM_STEPS;
-  uint8_t actives[NUM_STEPS];
-  uint8_t nA = 0;
-  for (uint8_t s = 0; s < NUM_STEPS; s++){
-    // Only mutate notes that are actually being triggered by the sequencer:
-    // honour machine overlays/patterns and skip anti-fill steps so we never
-    // touch a step that won't sound in the current pattern.
-    if (!isStepActive(ch, base + s)) continue;
-    if (fillState[ch][base + s] == 2) continue; // anti-fill: never plays
-    actives[nA++] = s;
-  }
-  if (nA == 0){
+  // Every enabled page, uniformly (no motif zone): any sounding step may
+  // change. Disabled pages are never touched. Scales with how busy the
+  // enabled pattern is (1 + active/4), so a sparse bar still changes audibly
+  // and a full one moves properly; each step is picked at most once a press.
+  auto rng = motifRandom;
+  uint8_t count = motifpages::mutateEnabled(numPages[ch], rng,
+    [&](uint16_t idx){
+      // Only mutate notes that are actually being triggered by the sequencer:
+      // honour machine overlays/patterns and skip anti-fill steps so we never
+      // touch a step that won't sound in the current pattern.
+      return isStepActive(ch, idx) && fillState[ch][idx] != 2;
+    },
+    [&](uint16_t idx){
+      applyOneMutation(ch, idx, (uint8_t)(idx % NUM_STEPS));
+    });
+  if (count == 0){
     Serial.print("MUTATE CH"); Serial.print(ch+1);
     Serial.println(" -> no active (triggered) steps");
-    return;
-  }
-  // Scale with how busy the pattern is so a sparse bar still changes audibly
-  // and a full one moves properly, rather than one step either way.
-  uint8_t count = 1 + nA / 4;
-  if (count > nA) count = nA;
-  for (uint8_t m = 0; m < count; m++){
-    // Consume the chosen step so one press never mutates it twice.
-    uint8_t pickIdx = (uint8_t)random(0, nA);
-    uint8_t pickStep = actives[pickIdx];
-    actives[pickIdx] = actives[--nA];
-    applyOneMutation(ch, base + pickStep, pickStep);
   }
 }
 
@@ -3843,8 +3832,9 @@ void SimpleSequencer::runEngine(){
       laneStepPending = currentStep;
       laneStepDirty = true;
       if (currentStep == 0){
-        // Just wrapped a full 16-step bar — advance page (mod MAX_PAGES).
-        globalPage = (globalPage + 1) % MAX_PAGES;
+        // Just wrapped a full 16-step bar. Wraps at 12 (lcm of 1..4) so every
+        // channel plays its own pages in order (3 pages: 1,2,3,1,...).
+        globalPage = motifpages::nextBar(globalPage);
       }
       clearKickOffbassSlot(currentStep);
       // Fire the reserved off-bass before normal synth tracks at the same
@@ -3936,8 +3926,6 @@ void SimpleSequencer::triggerChannel(uint8_t ch,uint8_t stepOverride,uint8_t pag
     }
   }
   vel = (uint8_t)constrain((int)vel + notesLaneOffset(ch, NL_VELOCITY,step), 0, 127);
-  // Accent-all (Function + Page) forces max velocity on the active channel.
-  if (accentAllHold && ch == selectedChannel) vel = 127;
   // Preserve the established per-step tail-tune source, but carry it in the
   // committed CC packet so the Seed receives every kick setting before its
   // fixed-key trigger. Keep the actual note velocity unchanged.
@@ -4181,6 +4169,39 @@ void SimpleSequencer::drawDisplay(){
     clearAnimEndMs = 0;
   }
 
+  // Page splash: Function + Page (page count) or a Page tap / Function +
+  // step 1..4 (edit page). Four boxes: enabled pages outlined, the edit page
+  // filled, disabled pages a dot.
+  if (pageAnimEndMs && (int32_t)(nowMs - pageAnimEndMs) < 0){
+    const uint8_t pc = pageAnimCh < NUM_CHANNELS ? pageAnimCh : 0;
+    const uint8_t np = motifpages::clampPages(numPages[pc]);
+    display.clearDisplay();
+    display.drawRect(0, 0, 128, 64, SH110X_WHITE);
+    display.setTextColor(SH110X_WHITE);
+    display.setTextSize(2);
+    display.setCursor(8, 6);
+    display.print("CH "); display.print(pc + 1);
+    display.setTextSize(1);
+    display.setCursor(70, 10);
+    if (pageAnimCount){ display.print(np); display.print(np == 1 ? " PAGE" : " PAGES"); }
+    else { display.print("EDIT P"); display.print(editPage[pc] + 1); }
+    for (uint8_t pg = 0; pg < MAX_PAGES; pg++){
+      const int bx = 8 + pg * 29, by = 30;
+      if (pg >= np){ display.drawPixel(bx + 12, by + 11, SH110X_WHITE); continue; }
+      const bool isEdit = (pg == editPage[pc]);
+      if (isEdit) display.fillRect(bx, by, 25, 22, SH110X_WHITE);
+      else display.drawRect(bx, by, 25, 22, SH110X_WHITE);
+      display.setTextSize(2);
+      display.setTextColor(isEdit ? SH110X_BLACK : SH110X_WHITE);
+      display.setCursor(bx + 7, by + 4);
+      display.print(pg + 1);
+    }
+    oledFlush(display);
+    return;
+  } else if (pageAnimEndMs){
+    pageAnimEndMs = 0;
+  }
+
   // Function + Pot1 BPM splash: shows current BPM while editing
   if (bpmFocusEndMs && nowMs < bpmFocusEndMs){
     display.clearDisplay();
@@ -4229,7 +4250,6 @@ void SimpleSequencer::drawDisplay(){
   }
   if (activeMenu == 3){ drawStepVisualiser(); return; }
   if (activeMenu == 4){ drawTrigMachineView(); return; }
-  if (activeMenu == 5){ drawPagesView();      return; }
   if (activeMenu == 6){ if(acidCompPage())drawAcidCompView();else if(synthMachine(selectedChannel))drawAcidView();else drawAnalogView(); return; }
 
   display.clearDisplay();
@@ -4579,6 +4599,18 @@ void SimpleSequencer::updateLEDs(){
   for(uint8_t g=0;g<5;++g)
     if(kickHeldButtonDown[g]||gestureActive[g])ledStrip.setPixelColor(gestureKeys[g],gestureColours[g]);
 
+  // Page splash (Page tap, Function + Page, Function + step 1..4): steps 1..4
+  // briefly show the channel's page map — edit page white, other enabled
+  // pages in the channel hue, disabled pages dark.
+  if (pageAnimEndMs && (int32_t)(millis() - pageAnimEndMs) < 0 && pageAnimCh == selCh){
+    for (uint8_t pg = 0; pg < MAX_PAGES; pg++){
+      uint32_t col = 0;
+      if (pg == editPage[selCh])      col = ledStrip.Color(255, 255, 255);
+      else if (pg < numPages[selCh])  col = ledStrip.Color(cr, cg, cb);
+      ledStrip.setPixelColor(pg, col);
+    }
+  }
+
   // ── Channel LEDs (idx 23..29 on the shared chain) ───────────────
   // Selected channel: GREEN if unmuted, YELLOW if muted.
   // Every other channel: RED if unmuted, OFF if muted.
@@ -4599,17 +4631,22 @@ void SimpleSequencer::updateLEDs(){
   for (uint8_t idx = LED_PAGE_INDEX; idx <= LED_FUNCTION_INDEX; idx++)
     ledStrip.setPixelColor(idx, 0);
   // Physical button -> activeMenu: Notes=MENU1(18), Step=MENU2(19),
-  // Euclid=MENU3(20), TrigMachines=MENU4(21); Pages lights the Page LED (16).
+  // Euclid=MENU3(20), TrigMachines=MENU4(21).
   uint8_t menuLed = 255;
   switch (activeMenu){
     case 1: menuLed = LED_MENU_BASE + 0; break; // Notes
     case 6: menuLed = LED_MENU_BASE + 1; break; // Analog Outs (MENU2 button)
     case 2: menuLed = LED_MENU_BASE + 2; break; // Euclid
     case 4: menuLed = LED_MENU_BASE + 3; break; // Trigger Machines
-    case 5: menuLed = LED_PAGE_INDEX;    break; // Pages
     default: break;
   }
   if (menuLed != 255) ledStrip.setPixelColor(menuLed, ledStrip.Color(120, 120, 120));
+  // Page LED: dark on a one-page channel; otherwise its colour names the page
+  // being edited (1 white, 2 cyan, 3 amber, 4 magenta).
+  if (numPages[selCh] > 1){
+    static const uint32_t pageColours[MAX_PAGES] = {0x787878, 0x00788C, 0xA05A00, 0x8C008C};
+    ledStrip.setPixelColor(LED_PAGE_INDEX, pageColours[editPage[selCh] % MAX_PAGES]);
+  }
   // Modifier LEDs light while held.
   if (fillModeActive)   ledStrip.setPixelColor(LED_FILL_INDEX,     ledStrip.Color(0, 180, 40));
   if (isFunctionHeld()) ledStrip.setPixelColor(LED_FUNCTION_INDEX, ledStrip.Color(200, 120, 0));
@@ -4622,13 +4659,8 @@ void SimpleSequencer::updateLEDs(){
     ledStrip.setPixelColor(LED_MENU_BASE + 3,   ledStrip.Color(pw, pw, pw));
   }
 
-  // Slide-all / accent-all performance overlays take over the whole strip.
-  if (accentAllHold){
-    // All LEDs flash red.
-    bool on = ((millis() / 120) % 2) == 0;
-    uint32_t col = on ? ledStrip.Color(255, 0, 0) : 0;
-    for (uint8_t i = 0; i < LED_COUNT; i++) ledStrip.setPixelColor(i, col);
-  } else if (slideAllHold){
+  // Slide-all performance overlay takes over the whole strip.
+  if (slideAllHold){
     // All LEDs ripple as a dark-purple wave.
     uint32_t t = millis();
     for (uint8_t i = 0; i < LED_COUNT; i++){
@@ -5759,85 +5791,6 @@ void SimpleSequencer::drawTrigMachineView(){
   oledFlush(display);
 }
 
-// ── Menu 5: Pages mode — screen 1 view ─────────────────────────────────
-void SimpleSequencer::drawPagesView(){
-  display.clearDisplay();
-  display.setTextColor(SH110X_WHITE);
-
-  // Channel tab strip at top
-  for (uint8_t c = 0; c < NUM_CHANNELS; c++){
-    int bx = 2 + c * 17;
-    if (c == selectedChannel){
-      display.fillRect(bx, 0, 16, 9, SH110X_WHITE);
-      display.setTextColor(SH110X_BLACK);
-    } else {
-      display.drawRect(bx, 0, 16, 9, SH110X_WHITE);
-      display.setTextColor(SH110X_WHITE);
-      if (muted[c]) display.drawLine(bx+1, 4, bx+14, 4, SH110X_WHITE);
-    }
-    display.setTextSize(1);
-    display.setCursor(bx + 5, 1);
-    display.print(c + 1);
-  }
-  display.setTextColor(SH110X_WHITE);
-
-  // Mode badge (GLOBAL or CHANNEL) + big page indicator
-  uint8_t ch = selectedChannel;
-  display.setTextSize(1);
-  display.setCursor(2, 12);
-  if (pageEditGlobal){
-    display.print("GLOBAL");
-  } else {
-    display.print("CH"); display.print(ch + 1);
-  }
-
-  // Big page number — depends on which mode is active
-  //   Global mode  : current playing page out of MAX_PAGES
-  //   Channel mode : the channel's pattern length (Pot1) with current edit
-  //                  page shown smaller above. Page button taps cycle the
-  //                  edit page within numPages.
-  display.setTextSize(3);
-  char buf[12];
-  if (pageEditGlobal){
-    snprintf(buf, sizeof(buf), "P%u/%u", (unsigned)(globalPage + 1), (unsigned)MAX_PAGES);
-  } else {
-    // Big: pattern length. Small annotation above shows edit page.
-    snprintf(buf, sizeof(buf), "%uPGS", (unsigned)numPages[ch]);
-    display.setTextSize(1);
-    display.setCursor(96, 12);
-    display.print("EDIT P");
-    display.print((int)(editPage[ch] + 1));
-    display.setTextSize(3);
-  }
-  int tw = (int)strlen(buf) * 18;
-  display.setCursor((128 - tw) / 2, 22);
-  display.print(buf);
-
-  // Footer row: STEPS  RATE
-  display.setTextSize(1);
-  display.setCursor(2, 50);
-  display.print("STEPS "); display.print(numSteps[ch]);
-
-  display.setCursor(64, 50);
-  // Show target rate (with a subtle "..." while ramping)
-  char rbuf[10];
-  float r = RATE_VALUES[rateIdx];
-  if (r >= 1.0f) snprintf(rbuf, sizeof(rbuf), "%.0fx", (double)r);
-  else           snprintf(rbuf, sizeof(rbuf), "%.2fx", (double)r);
-  display.print("RATE "); display.print(rbuf);
-  if (rateRamping) display.print("..");
-
-  // Bottom hint line — wording depends on the active scope
-  display.setCursor(2, 58);
-  if (pageEditGlobal){
-    display.print("P1 page  P2 steps  P3 rate");
-  } else {
-    display.print("P1 pages P2 steps  P3 rate");
-  }
-
-  oledFlush(display);
-}
-
 // --- Secondary OLED: global overview dashboard ------------------------------
 // Layout (128x64):
 //   Top bar  (y=0..11):  ▶/■ transport, BPM, step counter
@@ -6700,140 +6653,6 @@ void SimpleSequencer::drawOverview(){
         if (rIdx > 0){
           display2.drawPixel(x + 1, y + 1,
                              (active || isPhCol) ? SH110X_BLACK : SH110X_WHITE);
-        }
-      }
-    }
-    oledFlush(display2);
-    return;
-  }
-
-  // ── Menu 5: Pages mode — per-channel page summary + global page ─
-  if (activeMenu == 5){
-    display2.setTextColor(SH110X_WHITE);
-    display2.setTextSize(1);
-
-    // Top: GLOBAL page indicator (big-ish on the left, current edit mode on right)
-    display2.setCursor(2, 1);
-    display2.print("GLOBAL P");
-    display2.print((int)(globalPage + 1));
-    display2.print("/");
-    display2.print((int)MAX_PAGES);
-    // Right edge: which scope Pot1 is editing right now
-    display2.setCursor(86, 1);
-    display2.print(pageEditGlobal ? "[GLB]" : "[CH ]");
-    if (!pageEditGlobal){
-      display2.setCursor(110, 1);
-      display2.print((int)(selectedChannel + 1));
-    }
-    display2.drawFastHLine(2, 10, 124, SH110X_WHITE);
-
-    // 7-row table: channel | edit page | total pages | bar showing pages
-    const int rowH = 7;
-    const int gridY = 13;
-    for (uint8_t c = 0; c < NUM_CHANNELS; c++){
-      int y = gridY + c * rowH;
-      bool isSel = (c == selectedChannel);
-      if (isSel){
-        display2.fillRect(0, y - 1, 128, rowH, SH110X_WHITE);
-        display2.setTextColor(SH110X_BLACK);
-      } else {
-        display2.setTextColor(SH110X_WHITE);
-      }
-      // Channel label
-      display2.setCursor(2, y);
-      display2.print("CH"); display2.print((int)(c + 1));
-      // Mute marker
-      if (muted[c]){
-        display2.setCursor(20, y);
-        display2.print("M");
-      }
-      // Edit page / total
-      display2.setCursor(30, y);
-      display2.print("P"); display2.print((int)(editPage[c] + 1));
-      display2.print("/"); display2.print((int)numPages[c]);
-      // Number of steps
-      display2.setCursor(64, y);
-      display2.print("S"); display2.print((int)numSteps[c]);
-      // Playhead page indicator (which page this channel is currently on)
-      uint8_t playPg = numPages[c] > 0 ? (uint8_t)(globalPage % numPages[c]) : 0;
-      display2.setCursor(92, y);
-      display2.print("> P"); display2.print((int)(playPg + 1));
-    }
-    display2.setTextColor(SH110X_WHITE);
-    oledFlush(display2);
-    return;
-  }
-
-  // (Legacy multi-page grid view kept disabled by the early return above)
-  if (false){
-    display2.setTextColor(SH110X_WHITE);
-    display2.setTextSize(1);
-
-    // Show all pages stacked vertically — each page is one row of 16 cells.
-    // 4 rows of 8 px height max (32px total), with channel page label on the left.
-    const int gridY = 13;
-    const int rowH = 12; // 10 cell + 2 gap
-    const int cellW = 6, cellH = 9, gapX = 1;
-    const int labelW = 12;
-    for (uint8_t pg = 0; pg < MAX_PAGES; pg++){
-      int y = gridY + pg * rowH;
-      bool exists = (pg < numPages[ch]);
-      bool isEdit = (pg == editPage[ch]);
-      bool isPlay = isRunning && (pg == (uint8_t)(numPages[ch] > 0 ? (globalPage % numPages[ch]) : 0));
-
-      // Label box
-      if (isEdit){
-        display2.fillRect(0, y, labelW, cellH, SH110X_WHITE);
-        display2.setTextColor(SH110X_BLACK);
-      } else if (exists){
-        display2.drawRect(0, y, labelW, cellH, SH110X_WHITE);
-        display2.setTextColor(SH110X_WHITE);
-      } else {
-        display2.drawPixel(labelW/2, y + cellH/2, SH110X_WHITE);
-        display2.setTextColor(SH110X_WHITE);
-      }
-      if (exists){
-        display2.setCursor(3, y + 1);
-        display2.print("P"); display2.print(pg + 1);
-      }
-      // Playhead chevron above the row
-      if (isPlay){
-        display2.drawPixel(labelW/2 - 1, y - 2, SH110X_WHITE);
-        display2.drawPixel(labelW/2,     y - 2, SH110X_WHITE);
-        display2.drawPixel(labelW/2 + 1, y - 2, SH110X_WHITE);
-      }
-      display2.setTextColor(SH110X_WHITE);
-
-      // Step cells for this page
-      uint16_t base = (uint16_t)pg * NUM_STEPS;
-      for (uint8_t s = 0; s < NUM_STEPS; s++){
-        int x = labelW + 2 + s * (cellW + gapX);
-        bool on;
-        if (!exists){
-          on = false;
-        } else if (trigMachine[ch] != TM_OFF){
-          // For machines: the live machinePattern only reflects current play page.
-          // Show overlays distinctly; pattern only meaningful on play page.
-          uint8_t ov = machineOverlay[ch][base + s];
-          if (ov == 1) on = true;
-          else if (ov == 2) on = false;
-          else on = (pg == (uint8_t)(globalPage % numPages[ch])) && machinePattern[ch][s];
-        } else if (euclidEnabled[ch]){
-          on = euclidPattern[ch][base + s];
-        } else {
-          on = steps[ch][base + s];
-        }
-        // Playhead column highlight only on the currently-playing page
-        bool ph = isPlay && (s == currentStep);
-        if (ph && on){
-          display2.fillRect(x, y, cellW, cellH, SH110X_WHITE);
-        } else if (ph){
-          display2.drawRect(x, y, cellW, cellH, SH110X_WHITE);
-        } else if (on){
-          display2.fillRect(x, y, cellW, cellH, SH110X_WHITE);
-        } else if (exists){
-          // Faint grid dot
-          display2.drawPixel(x + cellW/2, y + cellH/2, SH110X_WHITE);
         }
       }
     }
