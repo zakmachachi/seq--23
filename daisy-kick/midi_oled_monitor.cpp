@@ -106,6 +106,16 @@ static volatile uint32_t bench_cap_n = BENCH_CAP_N;
 static volatile uint8_t bench_cap_state = 0, bench_cap_done = 0;
 static volatile bool bench_cap_request = false;
 static uint32_t bench_last_elapsed;
+// The slowest block of the second, stage by stage (cycles per block).
+static uint32_t bench_worst[PROF_SECTIONS + 1];
+static volatile uint32_t bench_worst_seen[PROF_SECTIONS + 1];
+// With a sequencer driving: "CAP!" records 2.4 s of [input 1, the kick ahead
+// of the mix, the output, the EXT IN gain, the distortion amount] and sends
+// it, followed by the last value of every CC received on the kick channel.
+static constexpr uint32_t BENCH_LIVE_N = 115200;
+static_assert(sizeof(bench_cap) == 5u * BENCH_LIVE_N * sizeof(float), "the live capture reuses the buffer");
+static volatile uint32_t bench_live_n = BENCH_LIVE_N;
+static uint8_t bench_cc[128];
 // Where the output converter's DMA is reading while a block is computed.
 // The driver copies a block to the converter's buffer only after the callback
 // returns; tx_taken[n] counts blocks of which the DMA had by then already
@@ -4998,6 +5008,20 @@ struct ExtSidechainCompressor
     }
 };
 static ExtSidechainCompressor ext_sidechain;
+// The input is ducked by a kick's hit, not by its whole length. A long or
+// distorted kick stays above the threshold from one hit to the next, which
+// held the input down for good (measured on the board: 14.5 dB down with no
+// recovery, against 8.4 dB down and pumping with a short kick). The detector
+// therefore hears the kick only for its first 60 ms, fading out over the
+// next 20 ms; after that the input comes back at RELEASE whatever the tail
+// does. How deep the duck goes still follows the kick's own level.
+static constexpr uint32_t EXT_HIT_SAMPLES = 2880, EXT_HIT_FADE_SAMPLES = 960;
+static inline float ExtSidechainHit(uint32_t kick_age_samples)
+{
+    if(kick_age_samples < EXT_HIT_SAMPLES) return 1.0f;
+    if(kick_age_samples >= EXT_HIT_SAMPLES + EXT_HIT_FADE_SAMPLES) return 0.0f;
+    return 1.0f - float(kick_age_samples - EXT_HIT_SAMPLES) * (1.0f / float(EXT_HIT_FADE_SAMPLES));
+}
 // The kick as it leaves at unity gain (before KICK GAIN), one sample ago.
 static float ext_sidechain_key = 0.0f;
 
@@ -8359,6 +8383,9 @@ static void ProcessMidiByte(uint8_t byte)
                 memset(kick_note_holds,0,sizeof(kick_note_holds));
                 return;
             }
+#if KICK_CPU_PROFILE && defined(__arm__)
+            bench_cc[cc & 127u] = uint8_t(value | 0x80u);   // top bit: received
+#endif
             HandleSixMacroCC(
                 cc,
                 value
@@ -8709,9 +8736,10 @@ static void AudioCallback(
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
-        // The kick ducks the input (EXT IN sidechain compressor); off, and
-        // at 0 dB, it passes bit for bit.
-        external = ext_sidechain.Process(external, ext_sidechain_key);
+        // The kick's hit ducks the input (EXT IN sidechain compressor); off,
+        // and at 0 dB, it passes bit for bit.
+        external = ext_sidechain.Process(external,
+            ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
         KickVoiceOut voice, previous_voice;
@@ -8922,6 +8950,17 @@ static void AudioCallback(
             bench_accum.res_sq += double(residue) * residue;
             bench_accum.out_sq += double(output_sample) * output_sample;
             bench_accum.out_diff_sq += double(dout) * dout;
+            const uint32_t live_n = bench_live_n;
+            if(live_n < BENCH_LIVE_N)
+            {
+                float* const live = &bench_cap[0][0][0];
+                live[live_n] = in[EXTERNAL_INPUT_CHANNEL_1][i];
+                live[BENCH_LIVE_N + live_n] = ext_sidechain_key;
+                live[2u * BENCH_LIVE_N + live_n] = output_sample;
+                live[3u * BENCH_LIVE_N + live_n] = ext_sidechain.on ? ext_sidechain.gain : 1.0f;
+                live[4u * BENCH_LIVE_N + live_n] = macro_character_wet;
+                bench_live_n = live_n + 1u;
+            }
             const uint32_t cap_n = bench_cap_n;
             if(cap_n < BENCH_CAP_N)
             {
@@ -8965,6 +9004,11 @@ static void AudioCallback(
     {
         PROF_END(PROF_FX);
         ProfBucket& b = prof_accum.bucket[character_shed_active ? 1 : 0];
+        if(raw_elapsed > bench_worst[PROF_SECTIONS])
+        {
+            bench_worst[PROF_SECTIONS] = raw_elapsed;
+            for(int s = 0; s < PROF_SECTIONS; ++s) bench_worst[s] = prof_block[s];
+        }
         for(int s = 0; s < PROF_SECTIONS; ++s){ b.sum[s] += prof_block[s]; prof_block[s] = 0; }
         b.total += raw_elapsed; ++b.blocks;
         bench_last_elapsed = raw_elapsed;
@@ -8983,6 +9027,7 @@ static void AudioCallback(
         prof_accum.samples += size;
         if(prof_accum.samples >= 48000u && !prof_snapshot_ready)
         {
+            for(int k = 0; k <= PROF_SECTIONS; ++k){ bench_worst_seen[k] = bench_worst[k]; bench_worst[k] = 0; }
             for(int k = 0; k < 8; ++k){ bench_tx_lead_seen[k] = bench_tx_lead[k]; bench_tx_lead[k] = 0; }
             for(int k = 0; k < 5; ++k){ bench_tx_taken_seen[k] = bench_tx_taken[k]; bench_tx_taken[k] = 0; }
             prof_snapshot = prof_accum;
@@ -9751,8 +9796,9 @@ int main(void)
                 str(" out_hf="); num(ratio(b.out_diff_sq, b.out_sq));
                 str(" res_rms="); num(rms(b.res_sq));
                 str(" in2_rms="); num(rms(b.loop_sq));
-                str("\r\ndma tx_lead=");
-                for(int k = 0; k < 8; ++k){ num(bench_tx_lead_seen[k]); str(k < 7 ? "," : " tx_taken="); }
+                str("\r\nworst=");
+                for(int k = 0; k <= PROF_SECTIONS; ++k){ num(bench_worst_seen[k]); str(k < PROF_SECTIONS ? "," : ""); }
+                str("\r\ndma tx_taken=");
                 for(int k = 0; k < 5; ++k){ num(bench_tx_taken_seen[k]); str(k < 4 ? "," : "\r\n"); }
             }
             hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));
@@ -9766,6 +9812,12 @@ int main(void)
         if(bench_cap_request)
         {
             bench_cap_request = false;
+            if(bench_midi_seen)
+            {
+                bench_live_n = 0;
+                const uint32_t waited = System::GetNow();
+                while(bench_live_n < BENCH_LIVE_N && System::GetNow() - waited < 4000u) ServiceMidi();
+            }
             auto send = [](const uint8_t* data, size_t size)
             {
                 while(size)
@@ -9786,6 +9838,7 @@ int main(void)
             put("\r\nCAPBEGIN "); dec(sizeof(bench_cap)); put(" "); dec(bench_cap_done); put("\r\n");
             send(reinterpret_cast<const uint8_t*>(head), size_t(h - head));
             send(reinterpret_cast<const uint8_t*>(bench_cap), sizeof(bench_cap));
+            send(bench_cc, sizeof(bench_cc));
             send(reinterpret_cast<const uint8_t*>("CAPEND\r\n"), 8);
         }
         // No sequencer: 8 s each of off, Mackie 1, off, Tube 1, off, RAT 1,

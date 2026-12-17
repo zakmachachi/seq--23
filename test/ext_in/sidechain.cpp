@@ -12,6 +12,10 @@
 //      of the input through at the strike.
 //   4. With no kick playing the input is not compressed at all: any level
 //      passes at IN LEVEL. LEVEL 0 mutes, 100 is unity, 127 is +10.8 dB.
+//   5. The duck follows a kick's hit, not its length: a kick that is still
+//      loud when the next one arrives (DECAY at its top, with and without
+//      Mackie at its top) ducks the input as deep as a short one and lets it
+//      back as far before the next kick.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -30,7 +34,8 @@ static void Midi(int a, int b, int c){ ProcessMidiByte(a); ProcessMidiByte(b); P
 static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, v); }
 
 struct Setup { int on = 0, depth = extin::DEFAULT_DEPTH, ratio = extin::DEFAULT_RATIO, attack = extin::DEFAULT_ATTACK,
-               release = extin::DEFAULT_RELEASE, level = extin::DEFAULT_LEVEL; bool send = true; };
+               release = extin::DEFAULT_RELEASE, level = extin::DEFAULT_LEVEL; bool send = true;
+               int decay = -1, mackie = -1; };   // sent only when set (the long-kick check, last)
 struct Render { std::vector<float> out, kick; };
 static const size_t PERIOD = 19200;            // a kick every 400 ms
 static const size_t HIT = PERIOD * 12;         // the strike at 4.8 s
@@ -42,6 +47,8 @@ static Render Session(const Setup& s, double tone, bool kicks = true)
     kick_trigger_pending = false; perf_quarter_note_ms = 60000.f / 150.f;
     g_samples = 0; daisy::System::now_ms = 0;
     CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_MIX_LINE_GAIN, 64);
+    if(s.decay >= 0) CC(CC_DECAY_ABSOLUTE, s.decay);
+    if(s.mackie >= 0){ CC(CC_CHARACTER_MODEL, 0); CC(CC_MACKIE_AMOUNT, s.mackie); }
     if(s.send)
     {
         CC(extin::ENABLE, s.on ? 127 : 0); CC(extin::DEPTH, s.depth); CC(extin::RATIO, s.ratio);
@@ -153,6 +160,28 @@ int main()
         printf("%s  no kick: a loud input passes bit for bit with the compressor at its hardest; LEVEL 0 is silent, 70 is %.2f dB, 127 is %.2f dB\n",
                ok ? "PASS" : "FAIL", down, up);
         fail |= !ok;
+    }
+    // 5. a long kick lets the input back
+    {
+        double d0, b0;
+        Duck(on, d0, b0);
+        for(int mackie : {0, 127})
+        {
+            Setup s = on; s.decay = 127; s.mackie = mackie;
+            const Render r = Session(s, 0.1);
+            const double duck = Db(Tone(r.out, HIT + 240, HIT + 1920), 0.1);
+            // the tone sits beside a loud kick tail here, so read the gain the
+            // input was given rather than the tone in the mix
+            double tail = 0; for(size_t n = HIT + 16320; n < HIT + 18960; ++n) tail = fmax(tail, fabs(r.kick[n]));
+            const Render kick_only = Session(s, 0.0);
+            std::vector<float> input_part(r.out.size());
+            for(size_t n = 0; n < r.out.size(); ++n) input_part[n] = r.out[n] - kick_only.out[n];
+            const double back = Db(Tone(input_part, HIT + 16320, HIT + 18960), 0.1);
+            const bool ok = tail > 0.2 && duck < -10.0 && back > b0 - 1.5;
+            printf("%s  long kick (DECAY 127, Mackie %d; kick still at %.2f before the next one): the input goes down %.1f dB and is back to %.1f dB (short kick: %.1f dB)\n",
+                   ok ? "PASS" : "FAIL", mackie, tail, duck, back, b0);
+            fail |= !ok;
+        }
     }
     return fail;
 }

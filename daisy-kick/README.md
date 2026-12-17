@@ -222,6 +222,14 @@ measured on the board). `test/ext_in/run.sh` checks it in the firmware's audio
 callback, including that the kick is the same sample for sample whatever
 arrives at the input.
 
+The detector hears a kick only for its first 60 ms (fading out over the next
+20 ms): the input is ducked by the hit and then comes back at RELEASE, however
+long the kick's tail is. Before this a long or distorted kick, which stays
+above the threshold from one hit to the next, held the input down for good
+(measured on the board with DECAY at 127: about 14.5 dB down with no recovery,
+against 8.4 dB down and pumping with a short kick). How deep the duck goes
+still follows the kick's own level.
+
 The Seed runs in its 480 MHz mode (`hw.Init(true)`). With Mackie, Tube or RAT
 on at any amount the work per sample doubles, kick or no kick, and at 400 MHz
 a stream at the audio input then came out gritty on the board; nothing in the
