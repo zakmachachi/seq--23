@@ -264,10 +264,12 @@ above the threshold from one hit to the next, held the input down for good
 against 8.4 dB down and pumping with a short kick). How deep the duck goes
 still follows the kick's own level.
 
-The Seed runs in its 480 MHz mode (`hw.Init(true)`). With Mackie, Tube or RAT
-on at any amount the work per sample doubles, kick or no kick, and at 400 MHz
-a stream at the audio input then came out gritty on the board; nothing in the
-signal path does that on the desktop.
+The Seed runs at 400 MHz. Its 480 MHz mode (`make OPT="-O2 -DKICK_480MHZ=true"`)
+gives a fifth more time per audio block, and was tried for that reason, but on
+the board it put a static noise on the output whenever the BPF bank was on;
+the 400 MHz build of the same source is clean (bench, 17 Dec 2026). The cost of
+400 MHz: with Mackie, Tube or RAT on, the first block of each kick runs past
+its slot (about 110 %, worked out from the 480 MHz bench figures).
 
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
 builds a bench firmware that prints, on USB serial once a second, cycle counts

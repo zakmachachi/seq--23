@@ -248,8 +248,12 @@ static constexpr float PI =
 #ifndef KICK_AUDIO_IN
 #define KICK_AUDIO_IN 0
 #endif
+/* Processor speed: 400 MHz (false) or the Seed's 480 MHz mode (true). At
+ * 480 MHz the board's analogue output carried a static noise whenever the
+ * BPF bank was on (heard on the bench, 17 Dec 2026; the two builds differ in
+ * this one value and the 400 MHz one is clean), so 400 MHz it is. */
 #ifndef KICK_480MHZ
-#define KICK_480MHZ true
+#define KICK_480MHZ false
 #endif
 /* Level of the kick oscillator (main and overlay voice) as it enters the
  * chain. 0.5 = 6 dB down, asked for at the bench to give the distortions
@@ -9608,15 +9612,13 @@ int main(void)
 
     hw.Configure();
 
-    // The Seed's 480 MHz mode (400 MHz otherwise): a fifth more time for
-    // every audio block. With a distortion model on, at any amount, the work
-    // per sample doubles, and at 400 MHz blocks then finished late on the
-    // board: a stream arriving at the audio input came out gritty the moment
-    // Mackie, Tube or RAT was at 1%, even with no kick playing. Only the CPU
-    // and bus clocks change; audio, SDRAM and QSPI run from their own PLLs,
-    // and every budget here is worked out from SystemCoreClock.
-    // -DKICK_480MHZ=0 builds the 400 MHz variant (to compare the board's
-    // noise at the two speeds).
+    // 400 MHz, or the Seed's 480 MHz mode with -DKICK_480MHZ=true (see
+    // KICK_480MHZ for why not). 480 MHz gives a fifth more time for every
+    // audio block: at 400 MHz the first block of a kick with a distortion
+    // model on runs past its slot (about 110 %, from the 480 MHz bench
+    // figures). Only the CPU and bus clocks differ; audio, SDRAM and QSPI run
+    // from their own PLLs, and every budget here is worked out from
+    // SystemCoreClock.
     hw.Init(KICK_480MHZ);
     InitEuroOutputs();
 
