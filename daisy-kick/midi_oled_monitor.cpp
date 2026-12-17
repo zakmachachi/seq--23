@@ -4780,8 +4780,9 @@ static RatKneeAdaa rat_knee;
                            amount = threshold, CC69 enable). Its gain is a
                            smoothed control signal, so the VCA multiply is
                            not a waveshaper and needs no oversampling.
-     x OUTPUT_KICK_TRIM, + EXT IN (ducked by the kick, see
-                           ExtSidechainCompressor), x line gain (CC53)
+     x OUTPUT_KICK_TRIM, x KICK GAIN (CC53): the kick is finished here
+     ExtSidechainCompressor  mixes EXT IN in, ducked by that finished kick's
+                           hit; KICK GAIN does not change the input's level
      OutputLimiterCeiling  look-ahead peak limiter at 48 kHz, a soft ceiling
                            behind it as a guard, then a final clamp at 1.0
                            that the tests show is never reached.
@@ -5022,7 +5023,7 @@ static inline float ExtSidechainHit(uint32_t kick_age_samples)
     if(kick_age_samples >= EXT_HIT_SAMPLES + EXT_HIT_FADE_SAMPLES) return 0.0f;
     return 1.0f - float(kick_age_samples - EXT_HIT_SAMPLES) * (1.0f / float(EXT_HIT_FADE_SAMPLES));
 }
-// The kick as it leaves at unity gain (before KICK GAIN), one sample ago.
+// The finished kick (after KICK GAIN): what the EXT IN compressor listens to.
 static float ext_sidechain_key = 0.0f;
 
 struct OutputLimiterCeiling
@@ -8736,10 +8737,6 @@ static void AudioCallback(
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
-        // The kick's hit ducks the input (EXT IN sidechain compressor); off,
-        // and at 0 dB, it passes bit for bit.
-        external = ext_sidechain.Process(external,
-            ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
         KickVoiceOut voice, previous_voice;
@@ -8917,18 +8914,23 @@ static void AudioCallback(
         }
         output_sample += overlay_high;
         PROF_END(PROF_FX);
-        // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim,
-        // EXT IN, line gain, then the limiter/ceiling. EXT IN is a live
-        // passthrough when EXT KICK is off: the kick ducks it (the sidechain
-        // compressor and the clocked pump), but no kick-only FX or the bus
-        // compressor touches it, and it never touches the kick.
+        // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim
+        // and KICK GAIN finish the kick. Only then does the EXT IN sidechain
+        // compressor mix the input in, keyed by that finished kick's hit:
+        // it is the last stage before the limiter/ceiling. No kick-only FX,
+        // the bus compressor or KICK GAIN touches the input (its level is
+        // EXT IN LEVEL), and the input never touches the kick. Off, and at
+        // 0 dB, the input passes bit for bit.
         output_sample = kick_bus_compressor.Process(output_sample,
             kick_comp_amount, kick_comp_enabled);
         PROF_END(PROF_COMP);
         output_sample *= OUTPUT_KICK_TRIM;
-        ext_sidechain_key = output_sample * (1.0f - external_kick_mode_mix);
-        output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
+        const float external_share = 1.0f - external_kick_mode_mix;
+        ext_sidechain_key = output_sample * external_share;
+        const float external_ducked = external_share * ext_sidechain.Process(
+            external_pumped, ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
+        output_sample += external_ducked;
         output_sample = output_limiter.Process(output_sample);
         PROF_END(PROF_LIMIT);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
@@ -8943,8 +8945,8 @@ static void AudioCallback(
             bench_accum.in_diff_sq += double(din) * din;
             bench_accum.in_nyq += (bench_n++ & 1u) ? -xin : xin;
             if(fabsf(xin) > bench_accum.in_peak) bench_accum.in_peak = fabsf(xin);
-            const float expected = bench_delay[bench_pos] * param_line_gain;
-            bench_delay[bench_pos] = external_pumped * (1.0f - external_kick_mode_mix);
+            const float expected = bench_delay[bench_pos];
+            bench_delay[bench_pos] = external_ducked;
             if(++bench_pos == 24u) bench_pos = 0;
             const float residue = output_sample - expected;
             bench_accum.res_sq += double(residue) * residue;

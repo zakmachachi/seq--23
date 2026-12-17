@@ -35,7 +35,8 @@ static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, v); }
 
 struct Setup { int on = 0, depth = extin::DEFAULT_DEPTH, ratio = extin::DEFAULT_RATIO, attack = extin::DEFAULT_ATTACK,
                release = extin::DEFAULT_RELEASE, level = extin::DEFAULT_LEVEL; bool send = true;
-               int decay = -1, mackie = -1; };   // sent only when set (the long-kick check, last)
+               int decay = -1, mackie = -1;      // sent only when set (the long-kick check)
+               int gain = 64; };                 // KICK GAIN (the last check)
 struct Render { std::vector<float> out, kick; };
 static const size_t PERIOD = 19200;            // a kick every 400 ms
 static const size_t HIT = PERIOD * 12;         // the strike at 4.8 s
@@ -46,7 +47,7 @@ static Render Session(const Setup& s, double tone, bool kicks = true)
     try{ firmware_main(); }catch(const daisy::HostAudioStarted&){}
     kick_trigger_pending = false; perf_quarter_note_ms = 60000.f / 150.f;
     g_samples = 0; daisy::System::now_ms = 0;
-    CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_MIX_LINE_GAIN, 64);
+    CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_MIX_LINE_GAIN, s.gain);
     if(s.decay >= 0) CC(CC_DECAY_ABSOLUTE, s.decay);
     if(s.mackie >= 0){ CC(CC_CHARACTER_MODEL, 0); CC(CC_MACKIE_AMOUNT, s.mackie); }
     if(s.send)
@@ -182,6 +183,19 @@ int main()
                    ok ? "PASS" : "FAIL", mackie, tail, duck, back, b0);
             fail |= !ok;
         }
+    }
+    // 6. KICK GAIN is the kick's level, not the input's
+    {
+        Setup low = on, high = on; low.gain = 20; high.gain = 110;
+        const Render mid = Session(on, 0.3, false);
+        const size_t d = Differ(mid.out, Session(low, 0.3, false).out) + Differ(mid.out, Session(high, 0.3, false).out);
+        const Render klow = Session(low, 0), khigh = Session(high, 0);
+        double pl = 0, ph = 0;
+        for(size_t n = HIT; n < HIT + PERIOD; ++n){ pl = fmax(pl, fabs(klow.out[n])); ph = fmax(ph, fabs(khigh.out[n])); }
+        const bool ok = d == 0 && ph > 1.5 * pl;
+        printf("%s  KICK GAIN 20 / 110: the input alone is the same sample for sample (%zu differ); the kick peaks at %.3f / %.3f\n",
+               ok ? "PASS" : "FAIL", d, pl, ph);
+        fail |= !ok;
     }
     return fail;
 }

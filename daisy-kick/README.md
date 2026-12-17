@@ -187,14 +187,17 @@ See [KICK_MENU2.md](../KICK_MENU2.md), the current
 
 The audio input goes through a sidechain compressor whose detector hears only
 the kick. Each kick turns the input down and it comes back afterwards; the
-kick itself is never processed by it. Input and kick are then mixed and leave
-by the same outputs, through KICK GAIN and the limiter:
+kick itself is never processed by it. It is the last stage of the chain: the
+kick is finished first (its FX, bus compressor and KICK GAIN), then the
+compressor mixes the input in, and only the limiter follows:
 
 ```
-inputs 1 + 2 -> gate -> sidechain compressor -> clocked PUMP --+
-                              ^ key                            |
-kick -> FX -> bus compressor -> trim --------------------------+-> KICK GAIN -> limiter -> outputs
+inputs 1 + 2 -> gate -> clocked PUMP -> sidechain compressor --+
+                                              ^ key            |
+kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> limiter -> outputs
 ```
+
+KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 
 SEQ-23 sends its controls on the Kick Seed's MIDI channel (`ExtInProtocol.h`):
 
@@ -213,8 +216,8 @@ to EXT IN (it then sends no MIDI). MENU 1 shows the knobs: K1 DEPTH (press:
 on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL. Leaving the mode
 switches the compressor off and puts the input back at unity.
 
-The detector takes the kick as it leaves at unity gain (after its own bus
-compressor, before KICK GAIN), as the largest peak of the last 18 to 27 ms, so
+The detector takes the finished kick (after its own bus compressor and KICK
+GAIN, so a louder kick ducks more), as the largest peak of the last 18 to 27 ms, so
 the gain does not ripple at the kick's pitch. With no kick playing the input is
 not compressed at all. The gain computer runs every 16 samples and the gain is
 ramped in between: about 3 instructions a sample on an emulated Cortex-M7 (not
