@@ -77,10 +77,47 @@ static uint32_t prof_mark, prof_block[PROF_SECTIONS];
 // Late blocks, which the callback's own time does not show: the longest and
 // the count of over-long waits between one callback's start and the next.
 // On time, every wait is one block (2 samples).
+// What the input carries and what leaves, in numbers, to find where grit
+// gets in when a distortion model is on and no kick is playing:
+//   in_*   the two inputs summed, as the converter delivers them
+//   res    the output minus the input it should be (24 samples earlier):
+//          anything the firmware itself adds while no kick plays
+// "hf" is the rms of the sample-to-sample difference over the rms: it rises
+// when samples are dropped, repeated or noisy. "nyq" is the part of the
+// input that alternates sign every sample (pickup at the block rate).
+struct BenchAudio
+{
+    double in_sq, in_diff_sq, in_nyq, out_sq, out_diff_sq, res_sq;
+    float in_peak;
+};
+static BenchAudio bench_accum, bench_snapshot;
+static float bench_in_prev, bench_out_prev, bench_delay[24];
+static uint32_t bench_pos, bench_n;
+// Without a sequencer attached the bench build steps through the distortion
+// models by itself (in the main loop); the first MIDI channel message ends that.
+static bool bench_midi_seen = false;
+static uint8_t bench_state = 255;
 static uint32_t prof_last_start, prof_gap_max, prof_gap_late;
-static volatile uint32_t prof_gap_max_seen, prof_gap_late_seen;
+// A block has one block period from its interrupt to hand its samples back.
+// prof_finish_*: how late it started (gap beyond one period) plus how long it
+// ran; over one period means the converter was given stale samples.
+static uint32_t prof_gap, prof_finish_max, prof_finish_over;
+static volatile uint32_t prof_gap_max_seen, prof_gap_late_seen, prof_finish_max_seen, prof_finish_over_seen;
+// Typing "DFU!" into the bench build's USB port restarts it in the ROM
+// bootloader, so the next image can be written without pressing BOOT.
+static volatile bool bench_dfu_request = false;
+static void BenchUsbReceive(uint8_t* data, uint32_t* length)
+{
+    static uint8_t matched = 0;
+    static const char key[] = "DFU!";
+    for(uint32_t i = 0; i < *length; ++i)
+    {
+        matched = data[i] == uint8_t(key[matched]) ? uint8_t(matched + 1u) : uint8_t(data[i] == uint8_t(key[0]));
+        if(matched == 4u){ bench_dfu_request = true; matched = 0; }
+    }
+}
 #define PROF_START() do { prof_mark = DWT->CYCCNT; \
-    const uint32_t prof_gap = prof_mark - prof_last_start; prof_last_start = prof_mark; \
+    prof_gap = prof_mark - prof_last_start; prof_last_start = prof_mark; \
     if(prof_gap > prof_gap_max) prof_gap_max = prof_gap; \
     if(prof_gap > SystemCoreClock / 48000u * 3u) ++prof_gap_late; } while(0)
 #define PROF_END(s) do { const uint32_t prof_now = DWT->CYCCNT; \
@@ -8369,6 +8406,11 @@ static void ServiceMidi()
             note_gate=false;active_kick_note=255;
             memset(kick_note_holds,0,sizeof(kick_note_holds));
         }
+#if KICK_CPU_PROFILE && defined(__arm__)
+        // a channel message, not line noise from an unpowered sequencer
+        if(!(received & MidiRxQueue::GAP) && (received & 0xffu) >= 0x80u && (received & 0xffu) < 0xf0u)
+            bench_midi_seen = true;
+#endif
         ProcessMidiByte(static_cast<uint8_t>(received));
     }
 
@@ -8820,6 +8862,24 @@ static void AudioCallback(
         output_sample = output_limiter.Process(output_sample);
         PROF_END(PROF_LIMIT);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
+#if KICK_CPU_PROFILE && defined(__arm__)
+        {
+            const float xin = in[EXTERNAL_INPUT_CHANNEL_1][i] + in[EXTERNAL_INPUT_CHANNEL_2][i];
+            const float din = xin - bench_in_prev, dout = output_sample - bench_out_prev;
+            bench_in_prev = xin; bench_out_prev = output_sample;
+            bench_accum.in_sq += double(xin) * xin;
+            bench_accum.in_diff_sq += double(din) * din;
+            bench_accum.in_nyq += (bench_n++ & 1u) ? -xin : xin;
+            if(fabsf(xin) > bench_accum.in_peak) bench_accum.in_peak = fabsf(xin);
+            const float expected = bench_delay[bench_pos] * param_line_gain;
+            bench_delay[bench_pos] = external_pumped * (1.0f - external_kick_mode_mix);
+            if(++bench_pos == 24u) bench_pos = 0;
+            const float residue = output_sample - expected;
+            bench_accum.res_sq += double(residue) * residue;
+            bench_accum.out_sq += double(output_sample) * output_sample;
+            bench_accum.out_diff_sq += double(dout) * dout;
+        }
+#endif
         out[KICK_OUTPUT_CHANNEL][i] = output_sample;
         out[EXTERNAL_OUTPUT_CHANNEL][i] = output_sample;
 
@@ -8854,13 +8914,23 @@ static void AudioCallback(
         for(int s = 0; s < PROF_SECTIONS; ++s){ b.sum[s] += prof_block[s]; prof_block[s] = 0; }
         b.total += raw_elapsed; ++b.blocks;
         if(raw_elapsed > b.max_block) b.max_block = raw_elapsed;
+        {
+            const uint32_t period = uint32_t(SystemCoreClock / 48000u * size);
+            const uint32_t finish = (prof_gap > period ? prof_gap - period : 0u) + raw_elapsed;
+            if(finish > prof_finish_max) prof_finish_max = finish;
+            if(finish > period) ++prof_finish_over;
+        }
         prof_accum.samples += size;
         if(prof_accum.samples >= 48000u && !prof_snapshot_ready)
         {
             prof_snapshot = prof_accum;
             prof_accum = ProfStats{};
+            bench_snapshot = bench_accum;
+            bench_accum = BenchAudio{};
             prof_gap_max_seen = prof_gap_max; prof_gap_late_seen = prof_gap_late;
             prof_gap_max = prof_gap_late = 0;
+            prof_finish_max_seen = prof_finish_max; prof_finish_over_seen = prof_finish_over;
+            prof_finish_max = prof_finish_over = 0;
             prof_snapshot_ready = true;
         }
     }
@@ -9535,8 +9605,10 @@ int main(void)
        -------------------------------------------------------- */
 
 #if defined(__arm__)
-    if(KICK_CPU_PROFILE)
-        hw.usb_handle.Init(UsbHandle::FS_INTERNAL);
+#if KICK_CPU_PROFILE
+    hw.usb_handle.Init(UsbHandle::FS_INTERNAL);
+    hw.usb_handle.SetReceiveCallback(BenchUsbReceive, UsbHandle::FS_INTERNAL);
+#endif
     if(KICK_USB_DIAGNOSTICS)
         hw.usb_handle.Init(UsbHandle::FS_INTERNAL); // plays without USB too
 #endif
@@ -9563,7 +9635,7 @@ int main(void)
             // Formatted by hand and sent straight to the CDC port: the
             // logger's printf does not fit in flash next to the USB stack.
             static ProfStats p;
-            static char text[420];
+            static char text[640];
             p = prof_snapshot;
             prof_snapshot_ready = false;
             char* w = text;
@@ -9581,8 +9653,11 @@ int main(void)
               str(" ms="); num(now_ms - last_ms); last_ms = now_ms; }
             str(" wait_max="); num(uint32_t(uint64_t(prof_gap_max_seen) * 1000u / (SystemCoreClock / 48000u * 2u)));
             str("/1000 late_blocks="); num(prof_gap_late_seen);
+            str(" finish_max="); num(uint32_t(uint64_t(prof_finish_max_seen) * 1000u / (SystemCoreClock / 48000u * 2u)));
+            str("/1000 finish_over="); num(prof_finish_over_seen);
             str(" extin="); str(ext_sidechain.on ? "on" : "off");
             str(" gate="); str(external_input_gate.open ? "open" : "shut");
+            str(" state="); num(bench_midi_seen ? 99u : uint32_t(bench_state));
             str(" mackie="); num(uint32_t(macro_mackie_amount * 127.f));
             str(" tube="); num(uint32_t(macro_tube_amount * 127.f));
             str(" rat="); num(uint32_t(macro_rat_amount * 127.f));
@@ -9601,7 +9676,46 @@ int main(void)
                 for(int c = 0; c < PROF_SECTIONS; ++c){ str(names[c]); num(uint32_t(b.sum[c] / n)); }
                 str("\r\n");
             }
+            {
+                // millionths of full scale; hf in thousandths
+                const BenchAudio b = bench_snapshot;
+                auto rms = [](double sq){ return uint32_t(sqrt(sq / 48000.0) * 1e6); };
+                auto ratio = [](double a, double b){ return b > 0.0 ? uint32_t(sqrt(a / b) * 1000.0) : 0u; };
+                str("aud in_rms="); num(rms(b.in_sq));
+                str(" in_pk="); num(uint32_t(b.in_peak * 1e6f));
+                str(" in_hf="); num(ratio(b.in_diff_sq, b.in_sq));
+                str(" in_nyq="); num(uint32_t(fabs(b.in_nyq) / 48000.0 * 1e6));
+                str(" out_rms="); num(rms(b.out_sq));
+                str(" out_hf="); num(ratio(b.out_diff_sq, b.out_sq));
+                str(" res_rms="); num(rms(b.res_sq));
+                str("\r\n");
+            }
             hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));
+        }
+        if(bench_dfu_request)
+        {
+            hw.StopAudio();
+            System::Delay(20);
+            System::ResetToBootloader();
+        }
+        // No sequencer: 8 s each of off, Mackie 1, off, Tube 1, off, RAT 1,
+        // off, Mackie 127, round and round.
+        if(!bench_midi_seen)
+        {
+            static uint32_t bench_next_ms = 4000u;
+            const uint32_t bench_now = System::GetNow();
+            if(int32_t(bench_now - bench_next_ms) >= 0)
+            {
+                bench_next_ms = bench_now + 8000u;
+                bench_state = uint8_t((bench_state + 1u) & 7u);
+                auto cc = [](uint8_t k, uint8_t v){ ProcessMidiByte(uint8_t(0xb0 | MIDI_CHANNEL_KICK));
+                                                   ProcessMidiByte(k); ProcessMidiByte(v); };
+                cc(CC_MACKIE_AMOUNT, 0); cc(CC_TUBE_AMOUNT, 0); cc(CC_RAT_AMOUNT, 0);
+                if(bench_state == 1){ cc(CC_CHARACTER_MODEL, 0); cc(CC_MACKIE_AMOUNT, 1); }
+                if(bench_state == 3){ cc(CC_CHARACTER_MODEL, 127); cc(CC_TUBE_AMOUNT, 1); }
+                if(bench_state == 5){ cc(CC_CHARACTER_MODEL, 64); cc(CC_RAT_AMOUNT, 1); }
+                if(bench_state == 7){ cc(CC_CHARACTER_MODEL, 0); cc(CC_MACKIE_AMOUNT, 127); }
+            }
         }
 #endif
 #if defined(__arm__)

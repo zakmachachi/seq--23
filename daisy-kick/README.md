@@ -229,8 +229,14 @@ signal path does that on the desktop.
 
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
 builds a bench firmware that prints, on USB serial once a second, cycle counts
-per stage and how many audio blocks started late (it leaves the unused SPI and
-USB host drivers out to fit).
+per stage, how many audio blocks started late or finished past their deadline,
+and what the audio input and the output carry (level, how much of it changes
+from one sample to the next, and the output minus the input it should be). It
+leaves the unused SPI and USB host drivers out to fit. With no sequencer
+attached it steps through the distortion models by itself, 8 s each: off,
+Mackie 1, off, Tube 1, off, RAT 1, off, Mackie 127; the first MIDI channel
+message stops that. Writing `DFU!` to its serial port restarts it in the ROM
+bootloader.
 
 ## MIDI and scheduling reliability
 
