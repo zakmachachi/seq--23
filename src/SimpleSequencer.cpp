@@ -635,7 +635,7 @@ void SimpleSequencer::extInText(uint8_t row,char* name,char* value,char* note) c
   };
   switch(row){
     case 0:strcpy(name,"DEPTH");snprintf(value,16,"%lddB",lroundf(extin::ThresholdDb(v[0])));
-      strcpy(note,extInOn?"kick level it ducks at":"OFF (K1 press)");break;
+      snprintf(note,16,"%s",extInOn?"kick threshold":"OFF (K1 press)");break;
     case 1:strcpy(name,"RATIO");
       if(v[1]>=127)strcpy(value,"LIMIT");else tenths(value,extin::Ratio(v[1]),":1");break;
     case 2:strcpy(name,"ATTACK");tenths(value,extin::AttackMs(v[2]),"ms");break;
