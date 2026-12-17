@@ -248,6 +248,9 @@ static constexpr float PI =
 #ifndef KICK_AUDIO_IN
 #define KICK_AUDIO_IN 0
 #endif
+#ifndef KICK_480MHZ
+#define KICK_480MHZ true
+#endif
 /* Level of the kick oscillator (main and overlay voice) as it enters the
  * chain. 0.5 = 6 dB down, asked for at the bench to give the distortions
  * more room: a clean kick leaves 6 dB quieter than it did (it peaked at
@@ -9612,7 +9615,9 @@ int main(void)
     // Mackie, Tube or RAT was at 1%, even with no kick playing. Only the CPU
     // and bus clocks change; audio, SDRAM and QSPI run from their own PLLs,
     // and every budget here is worked out from SystemCoreClock.
-    hw.Init(true);
+    // -DKICK_480MHZ=0 builds the 400 MHz variant (to compare the board's
+    // noise at the two speeds).
+    hw.Init(KICK_480MHZ);
     InitEuroOutputs();
 
 
