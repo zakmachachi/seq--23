@@ -236,9 +236,11 @@ leaves the unused SPI and USB host drivers out to fit. With no sequencer
 attached it steps through the distortion models by itself, 8 s each: off,
 Mackie 1, off, Tube 1, off, RAT 1, off, Mackie 127; the first MIDI channel
 message stops that. Five seconds into each of those states it keeps half a
-second of input 1, the cycles each block took, and the output as samples;
-writing `CAP!` to its serial port sends them (`CAPBEGIN <bytes> <states>`, the
-floats as [state][in1, block cycles, out][24000], `CAPEND`). States 4 and 6
+second of input 1, input 2 and the output as samples; writing `CAP!` to its
+serial port sends them (`CAPBEGIN <bytes> <states>`, the floats as
+[state][in1, in2, out][24000], `CAPEND`). Input 2 is kept out of the mix in
+this build, so the Seed's own output can be looped back into it and compared
+with the samples the firmware sent. States 4 and 6
 also turn the EXT IN compressor on. Each second it also prints where the
 output converter's DMA stood when a block began and whether it had taken any
 of the block before the block was finished. Writing `DFU!` restarts it in the ROM

@@ -87,7 +87,7 @@ static uint32_t prof_mark, prof_block[PROF_SECTIONS];
 // input that alternates sign every sample (pickup at the block rate).
 struct BenchAudio
 {
-    double in_sq, in_diff_sq, in_nyq, out_sq, out_diff_sq, res_sq;
+    double in_sq, in_diff_sq, in_nyq, out_sq, out_diff_sq, res_sq, loop_sq;
     float in_peak;
 };
 static BenchAudio bench_accum, bench_snapshot;
@@ -8698,8 +8698,14 @@ static void AudioCallback(
             ((external_kick_mode_target ? 1.0f : 0.0f) - external_kick_mode_mix) *
             RAW_909_SOURCE_SMOOTH_A;
 
+#if KICK_CPU_PROFILE && defined(__arm__)
+        // Bench: input 2 is a measuring input (the Seed's own output looped
+        // back to it), so it stays out of the mix.
+        float external = in[EXTERNAL_INPUT_CHANNEL_1][i] * EXTERNAL_INPUT_1_GAIN;
+#else
         float external = in[EXTERNAL_INPUT_CHANNEL_1][i] * EXTERNAL_INPUT_1_GAIN
                        + in[EXTERNAL_INPUT_CHANNEL_2][i] * EXTERNAL_INPUT_2_GAIN;
+#endif
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
@@ -8900,7 +8906,9 @@ static void AudioCallback(
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
 #if KICK_CPU_PROFILE && defined(__arm__)
         {
-            const float xin = in[EXTERNAL_INPUT_CHANNEL_1][i] + in[EXTERNAL_INPUT_CHANNEL_2][i];
+            const float xin = in[EXTERNAL_INPUT_CHANNEL_1][i];
+            const float loop = in[EXTERNAL_INPUT_CHANNEL_2][i];
+            bench_accum.loop_sq += double(loop) * loop;
             const float din = xin - bench_in_prev, dout = output_sample - bench_out_prev;
             bench_in_prev = xin; bench_out_prev = output_sample;
             bench_accum.in_sq += double(xin) * xin;
@@ -8919,9 +8927,7 @@ static void AudioCallback(
             {
                 const uint8_t cs = bench_cap_state & 7u;
                 bench_cap[cs][0][cap_n] = in[EXTERNAL_INPUT_CHANNEL_1][i];
-                // nothing is plugged into input 2 on the bench: this lane
-                // holds how many cycles the block before this one took
-                bench_cap[cs][1][cap_n] = float(bench_last_elapsed);
+                bench_cap[cs][1][cap_n] = in[EXTERNAL_INPUT_CHANNEL_2][i];
                 bench_cap[cs][2][cap_n] = output_sample;
                 bench_cap_n = cap_n + 1u;
                 if(cap_n + 1u == BENCH_CAP_N) bench_cap_done = uint8_t(bench_cap_done | (1u << cs));
@@ -9744,6 +9750,7 @@ int main(void)
                 str(" out_rms="); num(rms(b.out_sq));
                 str(" out_hf="); num(ratio(b.out_diff_sq, b.out_sq));
                 str(" res_rms="); num(rms(b.res_sq));
+                str(" in2_rms="); num(rms(b.loop_sq));
                 str("\r\ndma tx_lead=");
                 for(int k = 0; k < 8; ++k){ num(bench_tx_lead_seen[k]); str(k < 7 ? "," : " tx_taken="); }
                 for(int k = 0; k < 5; ++k){ num(bench_tx_taken_seen[k]); str(k < 4 ? "," : "\r\n"); }
