@@ -66,6 +66,15 @@ static volatile bool diag_snapshot_ready = false;
 #define KICK_CPU_PROFILE 0
 #endif
 #if KICK_CPU_PROFILE && defined(__arm__)
+// The USB stack does not fit beside the firmware at -O2. The Seed's SPI
+// driver and its USB host stack are linked but never used here; in this
+// bench build their entry points are replaced by nothing, which leaves both
+// out.
+extern "C" {
+void dsy_spi_global_init(void) {}
+HCD_HandleTypeDef hhcd_USB_OTG_HS;
+void HAL_HCD_IRQHandler(HCD_HandleTypeDef*) {}
+}
 enum { PROF_PRE, PROF_VOICE, PROF_BPF, PROF_CHAR, PROF_FX, PROF_COMP, PROF_LIMIT, PROF_SECTIONS };
 struct ProfBucket { uint64_t sum[PROF_SECTIONS]; uint64_t total; uint32_t blocks, max_block; };
 struct ProfStats { ProfBucket bucket[2]; uint32_t samples; };
@@ -162,6 +171,9 @@ static InputGate external_input_gate;
 // destroyed signal. CC11..19 (GestaltProtocol.h); all off until SEQ-23's
 // channel 7 is put in its EXT RADS mode. See effects/Gestalt.h.
 static gestalt::Engine gestalt_engine;
+// The kick as it leaves at unity gain, one sample ago: what GESTALT's
+// compressor measures beside the input, so that the kick pumps the input.
+static float gestalt_kick_key = 0.0f;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
 // gate: a source on either socket is heard, and one on input 1 alone is at
 // the level it always was. (Input 2 used to be muted because its socket
@@ -8541,7 +8553,7 @@ static void AudioCallback(
         // untouched.
         if(!gestalt_shed_active)
         {
-            external = gestalt_engine.Process(external);
+            external = gestalt_engine.Process(external, gestalt_kick_key);
             if(gestalt_engine.Active())
                 external *= external_input_gate.gain;
         }
@@ -8728,6 +8740,8 @@ static void AudioCallback(
         // EXT KICK is off: no kick-only FX touches it, and it meets the kick
         // at the compressor's input, so the compressor works on both
         // together. It is scaled so that it leaves at unity after the trim.
+        gestalt_kick_key = output_sample * OUTPUT_KICK_TRIM *
+                           (1.0f - external_kick_mode_mix);
         output_sample += external_pumped * (1.0f - external_kick_mode_mix) *
                          (1.0f / OUTPUT_KICK_TRIM);
         output_sample = kick_bus_compressor.Process(output_sample,
@@ -9498,6 +9512,9 @@ int main(void)
             str("MHz budget="); num(SystemCoreClock / 48000u);
             str(" overruns="); num(audio_overruns);
             str(" sheds="); num(character_sheds);
+            str(" gestalt_sheds="); num(gestalt_sheds);
+            str(" gestalt="); str(gestalt_engine.Active() ? "on" : "off");
+            str(" gate="); str(external_input_gate.open ? "open" : "shut");
             str(" mackie="); num(uint32_t(macro_mackie_amount * 127.f));
             str(" tube="); num(uint32_t(macro_tube_amount * 127.f));
             str(" rat="); num(uint32_t(macro_rat_amount * 127.f));

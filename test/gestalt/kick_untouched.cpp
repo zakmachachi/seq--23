@@ -9,6 +9,9 @@
 //      with RADS and PUMP on.
 //   3. The input goes through the bus compressor: at unity with it off,
 //      turned down with it on, and a kick turns the input down with it.
+//   4. GESTALT's own compressor hears the kick: each strike brings the input
+//      down and it swells back before the next (the pump). Without a kick
+//      it only levels.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -28,7 +31,8 @@ static void Midi(int a, int b, int c){ ProcessMidiByte(a); ProcessMidiByte(b); P
 static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, v); }
 
 // settings: 0 never touched, 1 the mode's defaults (as SEQ-23 sends them on
-// entering EXT RADS), 2 everything on, 3 on and then switched off (leaving).
+// entering EXT RADS), 2 everything on, 3 on and then switched off (leaving),
+// 4 PUMP alone: COMP 80 with the fastest release.
 // comp: bus compressor amount, 0 = off.
 static std::vector<float> Session(int settings, double tone, int comp = 0, bool kicks = true)
 {
@@ -39,7 +43,8 @@ static std::vector<float> Session(int settings, double tone, int comp = 0, bool 
     gestalt_engine.SetTables(gestalt_raw_tables());
     CC(CC_KICK_COMP_AMOUNT, comp); CC(CC_KICK_COMP_ENABLE, comp ? 127 : 0); CC(CC_MIX_LINE_GAIN, 64);
     if(settings == 1){ CC(11,0);CC(12,0);CC(13,24);CC(14,127);CC(15,127);CC(16,0);CC(17,64);CC(18,0);CC(19,64); }
-    if(settings >= 2){ CC(11,2);CC(12,44);CC(13,70);CC(14,60);CC(15,127);CC(16,110);CC(17,100);CC(18,100);CC(19,90); }
+    if(settings == 4){ CC(11,0);CC(12,0);CC(13,24);CC(14,127);CC(15,127);CC(16,80);CC(17,0);CC(18,0);CC(19,64); }
+    else if(settings >= 2){ CC(11,2);CC(12,44);CC(13,70);CC(14,60);CC(15,127);CC(16,110);CC(17,100);CC(18,100);CC(19,90); }
     std::vector<float> bus;
     float input[2], silence[2] = {0, 0}, l[2], r[2];
     const float* in[2] = {input, silence}; float* out[2] = {l, r};
@@ -47,7 +52,7 @@ static std::vector<float> Session(int settings, double tone, int comp = 0, bool 
     {
         if(kicks && n % 19200 == 0) Midi(0x90 | MIDI_CHANNEL_KICK, 36 + (n / 19200) % 5, 110);   // a kick every 400 ms
         if(kicks && n % 19200 == 9600) Midi(0x80 | MIDI_CHANNEL_KICK, 36 + (n / 19200) % 5, 0);
-        if(n == 96000 && settings >= 2) CC(12, 99);                                    // TABLE moves mid-session
+        if(n == 96000 && (settings == 2 || settings == 3)) CC(12, 99);                                    // TABLE moves mid-session
         if(n == 144000 && settings == 3){ CC(11,0);CC(12,0);CC(16,0);CC(18,0);CC(19,64); }
         for(int i = 0; i < 2; ++i) input[i] = float(tone * sin(2 * 3.14159265358979 * 440 * double(g_samples + i) / 48000.0));
         gestalt_engine.Sync();
@@ -103,6 +108,19 @@ int main()
         const bool ok = fabs(Db(off, 0.5 / sqrt(2.0))) < 0.05 && Db(on, off) < -1.0 && Db(during, before) < -1.0;
         printf("%s  the input goes through the bus compressor: tone alone %.2f dB from unity with it off, %.2f dB with it on; under a kick the tone moves %.2f dB\n",
                ok ? "PASS" : "FAIL", Db(off, 0.5 / sqrt(2.0)), Db(on, off), Db(during, before));
+        fail |= !ok;
+    }
+    // 4. the kick pumps the input through GESTALT's compressor
+    {
+        const std::vector<float> kickOnly = Session(4, 0), withKick = Session(4, 0.2), alone = Session(4, 0.2, 0, false);
+        std::vector<float> rest(withKick.size());
+        for(size_t i = 0; i < rest.size(); ++i) rest[i] = withKick[i] - kickOnly[i];
+        const size_t hit = 19200 * 12;                       // a strike at 4.8 s
+        const double ducked = Rms(rest, hit + 480, hit + 2400), back = Rms(rest, hit + 14400, hit + 18720);
+        const double steady = Db(Rms(alone, hit + 480, hit + 2400), Rms(alone, hit + 14400, hit + 18720));
+        const bool ok = Db(ducked, back) < -6.0 && fabs(steady) < 0.1 && Differ(kickOnly, Session(0, 0)) == 0;
+        printf("%s  PUMP COMP 80 on a steady tone: a kick takes it down %.1f dB and it swells back before the next; without a kick it stays level (%.2f dB); the kick itself is unchanged\n",
+               ok ? "PASS" : "FAIL", Db(ducked, back), steady);
         fail |= !ok;
     }
     return fail;

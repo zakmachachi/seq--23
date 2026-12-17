@@ -61,8 +61,14 @@ class Engine
     float GainReductionDb() const { return float(gr_) * (6.0206f / 256.f); }
 
     /* One sample of the audio input. With TABLE OFF, COMP OFF and OUT at 0 dB
-     * (and both faded out) the sample comes back as it went in. */
-    inline float Process(float x)
+     * (and both faded out) the sample comes back as it went in.
+     *
+     * key: what else is on the bus (the kick). The original is a master
+     * compressor: the drums are in what it measures, and that is its pump.
+     * Here only the input passes through it, so the kick is handed to the
+     * detector beside the input: it brings the gain down as it would in a
+     * mix, and is itself never touched. 0 is the original, bit for bit. */
+    inline float Process(float x, float key = 0.f)
     {
         if(frame_ == 0)
             BlockStart();
@@ -72,6 +78,11 @@ class Engine
             float s = x * 8388608.f;
             s = s > 8388607.f ? 8388607.f : s < -8388607.f ? -8388607.f : s;
             int v = int(s < 0.f ? s - .5f : s + .5f);
+            if(pump_ >= PUMP_COMP)
+            {
+                s = key * 8388608.f;
+                key_ = int(s > 8388607.f ? 8388607.f : s < -8388607.f ? -8388607.f : s);
+            }
             if(rads_)
                 v = RadsFrame(v);
             if(pump_ == PUMP_GAIN)
@@ -327,6 +338,7 @@ class Engine
     int pm_gfold_ = 1;
     int pm_og_ = 4096;
     int pm_peak_ = 0;
+    int key_ = 0;                       // the kick, for the detector only
     Svf pm_hp_ = {0, 0};
     int gr_ = 0;
     /* the block's constants */
@@ -514,14 +526,14 @@ class Engine
         if(frame_ < b_nr_)
             b_g_ += b_dg_;
         if(!(frame_ & 1))
-            Detect(x);
+            Detect(x + key_);
         return Ceil(Mul(x, b_g_));
     }
 
     inline int WarmFrame(int x)
     {
         if(!(frame_ & 1))
-            Detect(x);
+            Detect(x + key_);
         if(frame_ < b_nr_)
             b_g_ += b_dg_;
         const int v = ((x >> 8) * (b_g_ >> 4)) >> 8;

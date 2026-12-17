@@ -222,6 +222,17 @@ outputs through KICK GAIN and the limiter. If the Seed runs out of time,
 GESTALT is dropped for 2 s (the input passes clean) before the kick's
 character is.
 
+PUMP is a master compressor in the original: the drums are in what it
+measures, and that is what makes it pump. Here only the input passes through
+it, so the kick (as it leaves at unity gain) is handed to its detector beside
+the input. Each kick brings the input down and it swells back at the speed REL
+sets; the kick is never touched by it. With no kick playing it only levels
+the input, with COMP's make-up gain.
+
+To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
+builds a bench firmware that prints cycle counts per stage on USB serial once
+a second (it leaves the unused SPI and USB host drivers out to fit).
+
 The 512 wave tables are 131,072 bytes, the size of the Seed's whole internal
 flash, so they live in its QSPI flash chip (offset 0x700000, 16-byte header
 and checksum; `effects/GestaltTables.h`). **Each Kick Seed needs them written
@@ -237,7 +248,7 @@ flash the kick firmware as usual. DFU updates of the kick firmware never touch
 the QSPI chip, so this is not repeated. Without the tables TABLE does nothing
 and PUMP still works.
 
-Cost: 6.8 KB of flash (the image is 128,564 of 131,072 bytes), under 2 KB of
+Cost: 6.8 KB of flash (the image is 128,708 of 131,072 bytes), under 2 KB of
 RAM, and on an emulated Cortex-M7 about 160 cycles a sample on average and
 320 in the worst 2-sample block, of 8,333: the kick's worst case goes from 69 %
 to 73 % of the budget. Not measured on the board.
