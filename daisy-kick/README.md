@@ -185,6 +185,14 @@ See [KICK_MENU2.md](../KICK_MENU2.md), the current
 
 ## EXT IN: the audio input, ducked by the kick
 
+**Parked.** The whole audio-input pathway is switched off in the firmware as
+it is built (`KICK_AUDIO_IN 0` in `midi_oled_monitor.cpp`): the inputs are not
+read, nothing of them reaches the outputs, and the Seed plays the kick alone.
+The EXT IN CCs are still accepted and do nothing, so SEQ-23's channel 7
+EXT IN page has no effect; EXT KICK is ignored. Building with
+`-DKICK_AUDIO_IN=1` brings back everything described below, unchanged, and
+`test/ext_in/run.sh` keeps covering it that way.
+
 The audio input goes through a sidechain compressor whose detector hears only
 the kick. Each kick turns the input down and it comes back afterwards; the
 kick itself is never processed by it. It is the last stage of the chain: the

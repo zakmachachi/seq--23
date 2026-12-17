@@ -20,6 +20,9 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+// The audio input pathway is parked in the firmware (KICK_AUDIO_IN 0); this
+// test covers it, so it builds the firmware with the pathway on.
+#define KICK_AUDIO_IN 1
 #define main firmware_main
 #include "../../daisy-kick/midi_oled_monitor.cpp"
 #undef main

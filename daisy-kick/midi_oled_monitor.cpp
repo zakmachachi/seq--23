@@ -239,6 +239,15 @@ static constexpr float PI =
 // EXT IN back at unity (it was muted in software, which also left PUMP with
 // nothing to duck). The v1.4.0 input gate keeps an unplugged jack's pickup
 // out of the mix instead.
+/* The audio input pathway is parked: the inputs are not read and nothing of
+ * them reaches the outputs, so the gate, the clocked PUMP, the EXT IN
+ * sidechain compressor (CC11..16, still accepted, with no effect) and EXT
+ * KICK have nothing to work on. The Seed then plays the kick alone. Build
+ * with -DKICK_AUDIO_IN=1 to bring the pathway back as it was; the tests that
+ * cover it do so. */
+#ifndef KICK_AUDIO_IN
+#define KICK_AUDIO_IN 0
+#endif
 static constexpr float EXTERNAL_INPUT_1_GAIN = 1.00f;
 static InputGate external_input_gate;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
@@ -7856,7 +7865,8 @@ static bool HandleSixMacroCC(
             return true;
 
         case CC_MIX_EXT_KICK_MODE:
-            external_kick_mode_target = value >= 64;
+            // Parked with the audio input: EXT KICK would replace the kick with silence.
+            external_kick_mode_target = KICK_AUDIO_IN && value >= 64;
             return true;
 
 
@@ -8629,6 +8639,10 @@ static void AudioCallback(
             ((external_kick_mode_target ? 1.0f : 0.0f) - external_kick_mode_mix) *
             RAW_909_SOURCE_SMOOTH_A;
 
+#if !KICK_AUDIO_IN
+        // The audio input pathway is parked (see KICK_AUDIO_IN): muted.
+        const float external_pumped = 0.0f;
+#else
 #if KICK_CPU_PROFILE && defined(__arm__)
         // Bench: input 2 is a measuring input (the Seed's own output looped
         // back to it), so it stays out of the mix.
@@ -8642,6 +8656,7 @@ static void AudioCallback(
         external = external_input_gate.Process(external);
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
+#endif
         KickVoiceOut voice, previous_voice;
         kick_voice_previous.Process(previous_voice);
         kick_voice.Process(voice);
@@ -8830,11 +8845,16 @@ static void AudioCallback(
         PROF_END(PROF_COMP);
         output_sample *= OUTPUT_KICK_TRIM;
         output_sample *= param_line_gain;
+#if KICK_AUDIO_IN
         const float external_share = 1.0f - external_kick_mode_mix;
         ext_sidechain_key = output_sample * external_share;
         const float external_ducked = external_share * ext_sidechain.Process(
             external_pumped, ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
         output_sample += external_ducked;
+#else
+        const float external_ducked = 0.0f;   // parked: the kick alone
+        (void)external_ducked;
+#endif
         output_sample = output_clip.Process(output_sample);
         PROF_END(PROF_LIMIT);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
