@@ -279,9 +279,19 @@ int main(int argc, char** argv)
         {"ext 1.9k", "bank", -45, "BPF bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
         {"ext 5.3k", "bank", -42, "BPF bank, 3 bands on a steady EXT IN tone, clips at 48 kHz"},
     };
+    // There is no output limiter any more: a setting that drives the output
+    // past full scale is clipped flat there, and clipping at 48 kHz aliases.
+    // Those rows are listed, not held to the bounds, which describe the
+    // distortion models themselves.
+    size_t clipping = 0; std::string clipping_names;
     for(const Row& row : rows)
     {
-        CHECK(row.r.peak <= .96, "%s: peak %.4f above the limiter ceiling", row.name.c_str(), row.r.peak);
+        CHECK(row.r.peak <= 1.0, "%s: peak %.4f above full scale", row.name.c_str(), row.r.peak);
+        if(row.r.peak >= .99999)
+        {
+            ++clipping; clipping_names += (clipping_names.empty() ? "" : "; ") + row.name;
+            continue;
+        }
         // The dub echo is a regenerative loop (feedback 1.04) that rings at its
         // own delay frequencies by design; it is not a nonlinearity product.
         if(row.name.find("dub echo") != std::string::npos) continue;
@@ -296,7 +306,7 @@ int main(int argc, char** argv)
     }
     printf("distortion: %zu configurations, bounds: -80 dB default", rows.size());
     for(const Bound& b : bounds) printf("; %s | %s %.0f", b.probe, b.setup, b.db);
-    printf("\n");
+    printf("; %zu configurations clip at full scale (no limiter): %s\n", clipping, clipping_names.c_str());
     if(failures){ printf("distortion: %d FAILED checks\n", failures); return 1; }
     return 0;
 }

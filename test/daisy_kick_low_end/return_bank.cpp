@@ -17,7 +17,7 @@
 //   4. With no model it acts on the strike only: the tail gains less than
 //      -40 dB of the kick.
 //   5. MIX is a level: more MIX never gives less added band energy, and
-//      the output stays under the limiter's ceiling at 8x.
+//      the output stays under full scale at 8x.
 //
 //   return_bank            check
 //   return_bank --report   print the table only
@@ -77,7 +77,7 @@ static std::vector<float> Kick(int model, int note, int layers, int mix, double 
     CC(CC_BPF_LAYER3_FREQUENCY, CentreCC(1450));
     CC(CC_BPF_LAYER_COUNT, layers == 0 ? 0 : layers == 1 ? 43 : layers == 2 ? 85 : 127);
     CC(CC_BPF_RETURN_MIX, mix);
-    CC(CC_MIX_LINE_GAIN, 20);          // low line gain: the limiter stays out
+    CC(CC_MIX_LINE_GAIN, 20);          // low line gain: nothing clips
     CC(CC_DECAY_ABSOLUTE, 127);
     CC(CC_CHARACTER_MODEL, model == 2 ? 127 : model == 3 ? 64 : 0);
     if(model == 1) CC(CC_MACKIE_AMOUNT, 127);

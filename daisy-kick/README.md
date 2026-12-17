@@ -189,13 +189,19 @@ The audio input goes through a sidechain compressor whose detector hears only
 the kick. Each kick turns the input down and it comes back afterwards; the
 kick itself is never processed by it. It is the last stage of the chain: the
 kick is finished first (its FX, bus compressor and KICK GAIN), then the
-compressor mixes the input in, and only the limiter follows:
+compressor mixes the input in, and nothing follows it:
 
 ```
 inputs 1 + 2 -> gate -> clocked PUMP -> sidechain compressor --+
                                               ^ key            |
-kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> limiter -> outputs
+kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> outputs
 ```
+
+There is no output limiter (it turned the whole mix, input included, down
+whenever the mix passed -1 dBFS, and was removed). Past full scale the output
+clips flat, which sounds harsh. The default kick peaks at -3 dBFS at KICK GAIN
+0 dB, so it clips from about +3 dB of KICK GAIN, sooner with the input mixed
+in, and with KICK COMP on its strike reaches full scale at 0 dB already.
 
 KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 

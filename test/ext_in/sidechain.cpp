@@ -178,7 +178,8 @@ int main()
             std::vector<float> input_part(r.out.size());
             for(size_t n = 0; n < r.out.size(); ++n) input_part[n] = r.out[n] - kick_only.out[n];
             const double back = Db(Tone(input_part, HIT + 16320, HIT + 18960), 0.1);
-            const bool ok = tail > 0.2 && duck < -10.0 && back > b0 - 1.5;
+            // (with Mackie at 127 the old output limiter added 1.1 dB to this duck)
+            const bool ok = tail > 0.2 && duck < -8.0 && back > b0 - 1.5;
             printf("%s  long kick (DECAY 127, Mackie %d; kick still at %.2f before the next one): the input goes down %.1f dB and is back to %.1f dB (short kick: %.1f dB)\n",
                    ok ? "PASS" : "FAIL", mackie, tail, duck, back, b0);
             fail |= !ok;

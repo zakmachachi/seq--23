@@ -366,10 +366,9 @@ int main()
     auto hit = [&](int note){ midi(0xb0 | MIDI_CHANNEL_KICK, CC_KICK_TAIL_PITCH, 64); midi(0x90 | MIDI_CHANNEL_KICK, note, 64); };
     auto release = [&](int note){ midi(0x80 | MIDI_CHANNEL_KICK, note, 0); };
     cc(CC_MACKIE_AMOUNT, 0); cc(CC_TUBE_AMOUNT, 0); cc(CC_BPF_LAYER_COUNT, 0);
-    // The bus ends in a peak limiter at -1 dBFS. A WAVE 1 retrigger peaks
-    // 1.25x a fresh hit, which at 0 dB line gain is limited (as it should
-    // be) and then cannot equal the fresh hit sample for sample. These are
-    // voice/handover checks, so run them 6 dB down, where the bus is linear.
+    // The output clips at full scale (there is no limiter). A WAVE 1
+    // retrigger can peak 1.25x a fresh hit; these are voice/handover checks,
+    // so run them 6 dB down, where nothing can clip.
     midi(0xb0 | MIDI_CHANNEL_KICK, CC_MIX_LINE_GAIN, 40);
     cc(CC_KICK_SHAPE_ABSOLUTE, .5f); cc(CC_KICK_SWEEP_TIME, .5f); cc(CC_DECAY_ABSOLUTE, .6f);
     // Long enough between configurations for every tail to have ended.

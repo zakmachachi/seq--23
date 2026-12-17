@@ -65,7 +65,7 @@ static void Patch(int model, int amount, int bpf_layers)
     Boot();
     CC(CC_MACKIE_AMOUNT, 0); CC(CC_TUBE_AMOUNT, 0); CC(CC_RAT_AMOUNT, 0);
     CC(CC_BPF_LAYER_COUNT, bpf_layers ? 127 : 0);
-    CC(CC_MIX_LINE_GAIN, 30);          // low line gain: the limiter stays out
+    CC(CC_MIX_LINE_GAIN, 30);          // low line gain: nothing clips
     CC(CC_DECAY_ABSOLUTE, 127);
     CC(CC_CHARACTER_MODEL, model == 2 ? 127 : model == 3 ? 64 : 0);
     if(model == 1) CC(CC_MACKIE_AMOUNT, amount);

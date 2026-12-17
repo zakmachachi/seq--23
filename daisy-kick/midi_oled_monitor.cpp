@@ -91,8 +91,8 @@ struct BenchAudio
     float in_peak;
 };
 static BenchAudio bench_accum, bench_snapshot;
-static float bench_in_prev, bench_out_prev, bench_delay[24];
-static uint32_t bench_pos, bench_n;
+static float bench_in_prev, bench_out_prev;
+static uint32_t bench_n;
 // Without a sequencer attached the bench build steps through the distortion
 // models by itself (in the main loop); the first MIDI channel message ends that.
 static bool bench_midi_seen = false;
@@ -307,9 +307,7 @@ static bool PERF_QUANT_LOOPER_ENABLED = false;
  * 1.25 = +1.94 dB
  * 1.40 = +2.92 dB
  *
- * The final safety limiter still prevents uncontrolled full-scale
- * overs. If the signal is already at DAC full scale, software cannot
- * create more analogue voltage than the hardware output stage allows.
+ * Nothing limits the output after it: past DAC full scale it clips.
  */
 /*
  * HEADROOM FIX:
@@ -4783,18 +4781,8 @@ static RatKneeAdaa rat_knee;
      x OUTPUT_KICK_TRIM, x KICK GAIN (CC53): the kick is finished here
      ExtSidechainCompressor  mixes EXT IN in, ducked by that finished kick's
                            hit; KICK GAIN does not change the input's level
-     OutputLimiterCeiling  look-ahead peak limiter at 48 kHz, a soft ceiling
-                           behind it as a guard, then a final clamp at 1.0
-                           that the tests show is never reached.
-
-   The limiter delays the signal 12 samples ahead of its gain multiply, so
-   the gain computed from the undelayed input finishes its 9-sample duck
-   before the peak arrives: sample peaks never pass -1 dBFS and the waveform
-   is never bent, which is why this stage is not oversampled. (It first ran
-   inside a 4x FIR island; on the Seed that cost more than any distortion
-   model and tripped the character shed. Only the waveshapers - Mackie,
-   Tube, RAT - run oversampled.)
-   Latency of the stage: 24 samples (0.5 ms), constant in every setting.
+   Nothing follows the mix: no limiter, no soft ceiling, no delay. A sample
+   past full scale is clipped flat (OutputClip counts them).
    ============================================================ */
 
 // Float-only log2/exp2 for the gain computers (|error| < 0.001 dB), so no
@@ -4914,8 +4902,6 @@ struct KickBusCompressor
 };
 static KickBusCompressor kick_bus_compressor;
 
-// Look-ahead peak limiter + guard ceiling. Zero defaults (Reset() sets the
-// unity gains) so the object, with its delay lines, stays in .bss.
 /* EXT IN sidechain compressor (ExtInProtocol.h, CC11..16).
  *
  * The audio input, ducked by the kick: the detector hears only the kick (the
@@ -5026,109 +5012,26 @@ static inline float ExtSidechainHit(uint32_t kick_age_samples)
 // The finished kick (after KICK GAIN): what the EXT IN compressor listens to.
 static float ext_sidechain_key = 0.0f;
 
-struct OutputLimiterCeiling
+/* End of the chain. There is no limiter: the look-ahead limiter and its soft
+ * ceiling turned the whole mix down, audio input included, whenever the mix
+ * went over -1 dBFS, and were removed on request. All that is left is the
+ * converter's own range: a sample past full scale is clipped flat, and
+ * counted so the tests can say which settings do it. No delay. */
+struct OutputClip
 {
-    static constexpr float LIMIT = 0.891f;        // -1 dBFS (sample and half-sample peaks)
-    static constexpr float KNEE = 0.891f;         // soft ceiling, only for inter-sample residue
-    static constexpr float CEILING = 0.955f;      // its asymptote
-    static constexpr int SMOOTH = 5;              // 5+5 box: a 9-sample duck
-    static constexpr uint32_t BUCKET_SAMPLES = 432; // 3 x 9 ms peak buckets
-    static constexpr float RELEASE_A = 0.000208f; // 100 ms
-    static constexpr float RELEASE_HYSTERESIS = 1.0593f; // 0.5 dB
-    static constexpr int LOOKAHEAD = 12;          // samples; the same again after the gain
-    float before[LOOKAHEAD], after[LOOKAHEAD];
-    float peak[3], box1[SMOOTH], box2[SMOOTH];
-    uint32_t bucket_age;
-    int bucket, box_pos, delay_pos;
-    float x1, x2, x3, held, gain_previous;
-    // Diagnostics read by the tests: samples where the soft ceiling acted,
-    // where the final clamp acted, and the deepest limiter gain.
-    uint32_t ceiling_samples, final_clamps;
-    float lowest_gain;
-    void Reset()
+    uint32_t clipped_samples = 0;
+    void Reset() { clipped_samples = 0; }
+    inline float Process(float x)
     {
-        *this = OutputLimiterCeiling();
-        for(float& v : box1) v = 1.0f;
-        for(float& v : box2) v = 1.0f;
-        held = gain_previous = lowest_gain = 1.0f;
-    }
-    float SoftCeiling(float x)
-    {
-        const float magnitude = fabsf(x);
-        if(magnitude <= KNEE) return x;
-        ++ceiling_samples;
-        constexpr float range = CEILING - KNEE;
-        const float over = magnitude - KNEE;
-        const float shaped = KNEE + range * (over / (over + range));
-        return x < 0.0f ? -shaped : shaped;
-    }
-    float Process(float x)
-    {
-        // Peak of this sample and of the half-sample point between the two
-        // before it (4-point interpolation): catches most inter-sample peaks.
-        const float mid = 0.5625f * (x1 + x2) - 0.0625f * (x + x3);
-        const float level = fmaxf(fabsf(x), fabsf(mid));
-        x3 = x2; x2 = x1; x1 = x;
-        // Largest peak of the last 18-27 ms (three 9 ms buckets): longer than
-        // half a period of a 30 Hz kick, so a steady tone gets a steady gain
-        // (no ripple at the fundamental, no distortion from the limiter).
-        if(++bucket_age >= BUCKET_SAMPLES)
-        {
-            bucket_age = 0;
-            bucket = bucket == 2 ? 0 : bucket + 1;
-            peak[bucket] = 0.0f;
-        }
-        if(level > peak[bucket]) peak[bucket] = level;
-        const float envelope = fmaxf(fmaxf(peak[0], peak[1]), peak[2]);
-        const float required = envelope > LIMIT ? LIMIT / envelope : 1.0f;
-        // Instant duck (through the ramp below); 100 ms release towards the
-        // requirement as old peaks leave the window, but only once it is
-        // 0.5 dB above the held gain: sampled peaks of a steady tone vary a
-        // little from window to window, and following that would modulate it.
-        // Once nothing in the window needs limiting it always returns to
-        // unity, so a loud moment never leaves the output 0.5 dB down.
-        if(required <= held) held = required;
-        else if(required >= 1.0f || required > held * RELEASE_HYSTERESIS)
-            // Snap from 0.9998: in float the release stops advancing at
-            // 0.999857 (its step falls under half an ulp), so a 0.9999
-            // snap was never reached and the gain stayed 0.0012 dB low.
-            held = held > 0.9998f ? required : held + (required - held) * RELEASE_A;
-        // Two 5-sample moving averages: a smooth 9-sample duck. The signal
-        // is delayed 12 samples ahead of the multiply, so every gain averaged
-        // into the multiply that meets a peak already includes that peak's
-        // requirement: sample peaks cannot pass LIMIT.
-        box1[box_pos] = held;
-        float a = 0.0f; for(float v : box1) a += v;
-        box2[box_pos] = a * (1.0f / SMOOTH);
-        float g = 0.0f; for(float v : box2) g += v;
-        g *= 1.0f / SMOOTH;
-        if(++box_pos == SMOOTH) box_pos = 0;
-        if(g < lowest_gain) lowest_gain = g;
-        // The limiter only rides the gain: nothing here bends the waveform,
-        // so it runs at 48 kHz. (It ran inside a 4x FIR island; that cost
-        // more CPU than any distortion model and tripped the character
-        // shed on the Seed.) The soft ceiling stays as a guard that the
-        // look-ahead keeps idle; the total delay is still 24 samples.
-        const float ahead = before[delay_pos];
-        before[delay_pos] = x;
-        float out = after[delay_pos];
-        after[delay_pos] = SoftCeiling(ahead * g);
-        if(++delay_pos == LOOKAHEAD) delay_pos = 0;
-        gain_previous = g;
-        // Last resort: never reached in the tested grid (final_clamps == 0).
-        if(!(fabsf(out) <= 1.0f))
-        {
-            ++final_clamps;
-            out = out > 1.0f ? 1.0f : (out < -1.0f ? -1.0f : 0.0f);
-        }
-        return out;
+        if(fabsf(x) <= 1.0f) return x;
+        ++clipped_samples;
+        return x > 1.0f ? 1.0f : (x < -1.0f ? -1.0f : 0.0f);
     }
 };
-static OutputLimiterCeiling output_limiter;
-#define KICK_OUTPUT_LIMITER 1 // lets the host tests read the diagnostics
-static constexpr int OUTPUT_STAGE_LATENCY_SAMPLES = 24;
+static OutputClip output_clip;
+static constexpr int OUTPUT_STAGE_LATENCY_SAMPLES = 0;
 // Fixed kick-bus trim: the default kick (WAVE 0, SHAPE/DECAY 50%) peaks near
-// -3 dBFS at the DAC at 0 dB line gain, leaving the limiter untouched.
+// -3 dBFS at the DAC at 0 dB KICK GAIN.
 static constexpr float OUTPUT_KICK_TRIM = 0.854f;
 
 // Mackie channel/preamp character, based on the earlier project version that
@@ -8917,7 +8820,8 @@ static void AudioCallback(
         // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim
         // and KICK GAIN finish the kick. Only then does the EXT IN sidechain
         // compressor mix the input in, keyed by that finished kick's hit:
-        // it is the last stage before the limiter/ceiling. No kick-only FX,
+        // it is the last stage (nothing limits the mix after it; past full
+        // scale the output clips). No kick-only FX,
         // the bus compressor or KICK GAIN touches the input (its level is
         // EXT IN LEVEL), and the input never touches the kick. Off, and at
         // 0 dB, the input passes bit for bit.
@@ -8931,7 +8835,7 @@ static void AudioCallback(
         const float external_ducked = external_share * ext_sidechain.Process(
             external_pumped, ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
         output_sample += external_ducked;
-        output_sample = output_limiter.Process(output_sample);
+        output_sample = output_clip.Process(output_sample);
         PROF_END(PROF_LIMIT);
         if(!std::isfinite(output_sample)) output_sample = 0.0f;
 #if KICK_CPU_PROFILE && defined(__arm__)
@@ -8945,9 +8849,7 @@ static void AudioCallback(
             bench_accum.in_diff_sq += double(din) * din;
             bench_accum.in_nyq += (bench_n++ & 1u) ? -xin : xin;
             if(fabsf(xin) > bench_accum.in_peak) bench_accum.in_peak = fabsf(xin);
-            const float expected = bench_delay[bench_pos];
-            bench_delay[bench_pos] = external_ducked;
-            if(++bench_pos == 24u) bench_pos = 0;
+            const float expected = external_ducked;
             const float residue = output_sample - expected;
             bench_accum.res_sq += double(residue) * residue;
             bench_accum.out_sq += double(output_sample) * output_sample;
@@ -9591,7 +9493,7 @@ static void ResetAudioDspState()
     rat_oversampling.Reset();
     macro_character_processor.Reset();
     kick_bus_compressor.Reset();
-    output_limiter.Reset();
+    output_clip.Reset();
     kick_reverb.Reset();
     external_reverb.Reset(true);
     external_pitch_fx.Reset();

@@ -1,18 +1,19 @@
-// Kick output stage: DAC ceiling, bus compressor, level calibration, latency.
+// Kick output stage: full-scale clip, bus compressor, level calibration, latency.
 //
 // Everything except the compressor's static curve runs through the
 // production audio callback in the hardware's 2-sample blocks, set up with
 // real MIDI CCs.
 //   1. Ceiling: a grid of WAVE x character model x BPF x compressor x line
 //      gain x dub echo x EXT IN (passthrough and EXT KICK, full-scale sines),
-//      note / SHAPE / DECAY cycled, hits retriggered at 185 BPM. The DAC never
-//      passes 1.0 and the final clamp after the limiter never acts.
+//      note / SHAPE / DECAY cycled, hits retriggered at 185 BPM. There is no
+//      limiter: the output is finite and never passes 1.0 because it is
+//      clipped there, and the test reports how many settings clip.
 //   2. Compressor: static curve 4:1 with a soft knee, a 15 ms attack that lets
 //      the strike through, exact bypass when off or at amount 0, no zipper
 //      when the amount moves or it is switched.
-//   3. Calibration: the default kick at CC53 = 64 peaks near -3 dBFS with the
-//      limiter untouched.
-//   4. Latency: the stage adds a constant 24 samples whatever the gain, the
+//   3. Calibration: the default kick at CC53 = 64 peaks near -3 dBFS and
+//      does not clip.
+//   4. Latency: the end of the chain adds no delay whatever the gain, the
 //      compressor none, each character model the same delay at any amount,
 //      and the kick's onset does not move with line gain or compressor.
 #include <cmath>
@@ -86,9 +87,8 @@ static void CeilingGrid()
     struct Ext { int kind; double hz; };           // 0 none, 1 passthrough, 2 EXT KICK
     const Ext exts[] = {{0, 0}, {1, 60}, {1, 1000}, {2, 60}, {2, 9000}};
     const size_t hit = (size_t)(kRate * 60.0 / 185.0 / 4.0) / 2 * 2;   // 16ths at 185 BPM
-    size_t configs = 0; uint64_t ceiling_samples = 0, samples = 0;
-    double worst = 0, lowest_gain = 1; std::string worst_name;
-    uint32_t clamps = 0;
+    size_t configs = 0, clipping_configs = 0, clipping_kick_only = 0, kick_only = 0; uint64_t clipped = 0, samples = 0;
+    double worst = 0; std::string worst_name;
     for(int wi = 0; wi < 3; ++wi) for(int mi = 0; mi < 4; ++mi) for(int bpf = 0; bpf < 2; ++bpf)
     for(int comp = 0; comp < 2; ++comp) for(int li = 0; li < 3; ++li) for(int dub = 0; dub < 2; ++dub)
     for(int ei = 0; ei < 5; ++ei)
@@ -111,8 +111,7 @@ static void CeilingGrid()
         g_tone_hz = ext.hz; g_tone_level = ext.kind ? 1.0 : 0.0;   // full-scale EXT IN
         std::vector<float> bus; bus.reserve(48000 * 3);
         Render(bus, 4800);
-        const uint32_t clamps_before = output_limiter.final_clamps;
-        const uint32_t ceiling_before = output_limiter.ceiling_samples;
+        const uint32_t clipped_before = output_clip.clipped_samples;
         // 8 hits at 16ths, 4 at 8ths (retrigger handover mid-strike and mid-tail).
         for(int h = 0; h < 12; ++h){ NoteOn(note); Render(bus, h < 8 ? hit : 2 * hit); }
         NoteOff(note);
@@ -124,19 +123,17 @@ static void CeilingGrid()
                  waves[wi], models[mi], bpf, comp, lines[li], dub, ext.kind, ext.hz, note, shape, decay);
         CHECK(finite, "%s: non-finite output", name);
         CHECK(peak <= 1.0, "%s: DAC peak %.4f", name, peak);
-        CHECK(output_limiter.final_clamps == clamps_before, "%s: final clamp acted %u times", name, output_limiter.final_clamps - clamps_before);
-        clamps += output_limiter.final_clamps - clamps_before;
-        ceiling_samples += output_limiter.ceiling_samples - ceiling_before;
+        const uint32_t now_clipped = output_clip.clipped_samples - clipped_before;
+        clipped += now_clipped; clipping_configs += now_clipped != 0;
+        if(ext.kind == 0){ ++kick_only; clipping_kick_only += now_clipped != 0; }
         samples += bus.size();
-        lowest_gain = std::min(lowest_gain, (double)output_limiter.lowest_gain);
         if(peak > worst){ worst = peak; worst_name = name; }
         ++configs;
     }
-    printf("ceiling: %zu configurations, %.1f s at 185 BPM: DAC peak max %.4f (%.2f dBFS, %s), "
-           "final clamp %u, soft ceiling active %.3f%% of samples, deepest limiting %.1f dB\n",
-           configs, samples / kRate, worst, Db(worst), worst_name.c_str(), clamps,
-           100.0 * ceiling_samples / (double)samples, Db(lowest_gain));
-    CHECK(worst <= .96, "DAC peak %.4f above the 0.955 ceiling plus decimation margin", worst);
+    printf("full scale: %zu configurations, %.1f s at 185 BPM: DAC peak max %.4f (%s); no limiter, so %zu of them clip "
+           "(%zu of the %zu with nothing at the input), %.3f%% of all samples\n",
+           configs, samples / kRate, worst, worst_name.c_str(), clipping_configs, clipping_kick_only, kick_only,
+           100.0 * clipped / (double)samples);
 }
 
 // ======================================================= 2. compressor
@@ -230,7 +227,7 @@ static void Compressor()
 }
 
 // ===================================================== 3. calibration
-struct Level { double peak, rms; float lowest_gain; uint32_t ceiling; };
+struct Level { double peak, rms; uint32_t clipped; };
 static Level DefaultKick(int line_cc)
 {
     Boot();
@@ -238,9 +235,9 @@ static Level DefaultKick(int line_cc)
     std::vector<float> bus;
     Render(bus, 24000);
     const size_t from = bus.size();
-    const uint32_t ceiling_before = output_limiter.ceiling_samples;
+    const uint32_t clipped_before = output_clip.clipped_samples;
     NoteOn(36); Render(bus, 24000); NoteOff(36); Render(bus, 24000);
-    return {Peak(bus, from), Rms(bus, from, 24000), output_limiter.lowest_gain, output_limiter.ceiling_samples - ceiling_before};
+    return {Peak(bus, from), Rms(bus, from, 24000), output_clip.clipped_samples - clipped_before};
 }
 static void Calibration()
 {
@@ -248,14 +245,14 @@ static void Calibration()
     for(int line : {0, 64, 96, 127})
     {
         const Level l = DefaultKick(line);
-        printf("calibration: default kick, CC53 %3d (line %+5.1f dB): DAC peak %.4f (%.2f dBFS), RMS first 500 ms %.4f (%.2f dBFS), limiter %.2f dB\n",
-               line, Db(OutputGainFromCC((uint8_t)line)), l.peak, Db(l.peak), l.rms, Db(l.rms), Db(l.lowest_gain));
+        printf("calibration: default kick, CC53 %3d (line %+5.1f dB): DAC peak %.4f (%.2f dBFS), RMS first 500 ms %.4f (%.2f dBFS), %u samples clipped\n",
+               line, Db(OutputGainFromCC((uint8_t)line)), l.peak, Db(l.peak), l.rms, Db(l.rms), l.clipped);
         if(line == 64)
         {
             CHECK(l.peak > .66 && l.peak < .74, "default kick peak %.4f, expected ~0.70 (-3 dBFS)", l.peak);
-            CHECK(l.lowest_gain == 1.f && l.ceiling == 0, "default kick touches the limiter (%.3f dB) or ceiling (%u)", Db(l.lowest_gain), l.ceiling);
+            CHECK(l.clipped == 0, "default kick clips (%u samples)", l.clipped);
         }
-        CHECK(l.peak <= .96, "CC53 %d peak %.4f", line, l.peak);
+        CHECK(l.peak <= 1.0, "CC53 %d peak %.4f", line, l.peak);
         CHECK(l.rms > previous, "CC53 %d is not louder than the setting below", line);
         previous = l.rms;
     }
@@ -264,14 +261,14 @@ static void Calibration()
 // ======================================================= 4. latency
 static void Latency()
 {
-    // The stage alone: an impulse comes out 24 samples later at any level,
-    // limited or not.
+    // The end of the chain alone: an impulse comes out at once at any level,
+    // clipped or not.
     for(float a : {.01f, .5f, 2.f, 30.f})
     {
-        OutputLimiterCeiling lim; lim.Reset();
+        OutputClip lim; lim.Reset();
         int at = -1; float best = 0;
         for(int i = 0; i < 200; ++i){ const float y = fabsf(lim.Process(i == 10 ? a : 0.f)); if(y > best){ best = y; at = i - 10; } }
-        printf("latency: limiter stage impulse %5.2f -> peak %.4f at +%d samples\n", a, best, at);
+        printf("latency: end of chain impulse %5.2f -> peak %.4f at +%d samples\n", a, best, at);
         CHECK(at == OUTPUT_STAGE_LATENCY_SAMPLES, "impulse %.2f peaks at %d, expected %d", a, at, OUTPUT_STAGE_LATENCY_SAMPLES);
     }
     // The compressor is a VCA: no delay at any amount.
@@ -338,9 +335,8 @@ static void Latency()
 }
 
 // ==================================================== 5. retrigger
-// A retriggered hit must not be louder than a fresh one by enough to reach
-// the limiter at unity line gain: the limiter would duck that hit's body and
-// rolls would sound uneven. Measured at 0 dB, where the limiter can act.
+// A retriggered hit must not be louder than a fresh one by enough to clip
+// at unity KICK GAIN, and its body must match a fresh hit's.
 static void Retrigger()
 {
     for(int wave : {0, 127}) for(double bpm : {150.0, 185.0})
@@ -361,18 +357,18 @@ static void Retrigger()
         const size_t hit = (size_t)(kRate * 60.0 / bpm / 4.0) / 2 * 2;
         const size_t fresh = bus.size();
         NoteOn(43); Render(bus, 960); NoteOff(43); Render(bus, 240000);
-        output_limiter.lowest_gain = 1.f;
+        const uint32_t clipped_before = output_clip.clipped_samples;
         const size_t first = bus.size();
         for(int h = 0; h < 8; ++h){ NoteOn(43); Render(bus, hit); }
         NoteOff(43);
         const double fresh_peak = Peak(bus, fresh, fresh + hit), retrigger_peak = Peak(bus, first + hit);
         const double fresh_body = Peak(bus, fresh + 1920, fresh + 3840);
         const double retrigger_body = Peak(bus, first + 5 * hit + 1920, first + 5 * hit + 3840);
-        printf("retrigger: WAVE %3d, 16ths at %.0f BPM, line 0 dB: peak %.3f vs fresh %.3f (x%.2f), limiter %.2f dB, body 40-80 ms %+.2f dB vs fresh\n",
+        printf("retrigger: WAVE %3d, 16ths at %.0f BPM, line 0 dB: peak %.3f vs fresh %.3f (x%.2f), %u samples clipped, body 40-80 ms %+.2f dB vs fresh\n",
                wave, bpm, retrigger_peak, fresh_peak, retrigger_peak / fresh_peak,
-               Db(output_limiter.lowest_gain), Db(retrigger_body / fresh_body));
+               output_clip.clipped_samples - clipped_before, Db(retrigger_body / fresh_body));
         CHECK(fresh_peak > .66 && fresh_peak < .76, "WAVE %d %.0f BPM: reference hit peak %.3f, expected ~0.71", wave, bpm, fresh_peak);
-        CHECK(output_limiter.lowest_gain == 1.f, "WAVE %d %.0f BPM: retriggers duck the limiter by %.2f dB", wave, bpm, Db(output_limiter.lowest_gain));
+        CHECK(output_clip.clipped_samples == clipped_before, "WAVE %d %.0f BPM: retriggers clip %u samples", wave, bpm, output_clip.clipped_samples - clipped_before);
         CHECK(retrigger_peak <= 1.12 * fresh_peak, "WAVE %d %.0f BPM: retriggered peak %.2f x fresh", wave, bpm, retrigger_peak / fresh_peak);
         CHECK(fabs(Db(retrigger_body / fresh_body)) < .05, "WAVE %d %.0f BPM: retriggered body %+.2f dB vs fresh", wave, bpm, Db(retrigger_body / fresh_body));
     }
