@@ -222,9 +222,15 @@ measured on the board). `test/ext_in/run.sh` checks it in the firmware's audio
 callback, including that the kick is the same sample for sample whatever
 arrives at the input.
 
+The Seed runs in its 480 MHz mode (`hw.Init(true)`). With Mackie, Tube or RAT
+on at any amount the work per sample doubles, kick or no kick, and at 400 MHz
+a stream at the audio input then came out gritty on the board; nothing in the
+signal path does that on the desktop.
+
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
-builds a bench firmware that prints cycle counts per stage on USB serial once
-a second (it leaves the unused SPI and USB host drivers out to fit).
+builds a bench firmware that prints, on USB serial once a second, cycle counts
+per stage and how many audio blocks started late (it leaves the unused SPI and
+USB host drivers out to fit).
 
 ## MIDI and scheduling reliability
 

@@ -74,7 +74,15 @@ struct ProfStats { ProfBucket bucket[2]; uint32_t samples; };
 static ProfStats prof_accum, prof_snapshot;
 static volatile bool prof_snapshot_ready = false;
 static uint32_t prof_mark, prof_block[PROF_SECTIONS];
-#define PROF_START() (prof_mark = DWT->CYCCNT)
+// Late blocks, which the callback's own time does not show: the longest and
+// the count of over-long waits between one callback's start and the next.
+// On time, every wait is one block (2 samples).
+static uint32_t prof_last_start, prof_gap_max, prof_gap_late;
+static volatile uint32_t prof_gap_max_seen, prof_gap_late_seen;
+#define PROF_START() do { prof_mark = DWT->CYCCNT; \
+    const uint32_t prof_gap = prof_mark - prof_last_start; prof_last_start = prof_mark; \
+    if(prof_gap > prof_gap_max) prof_gap_max = prof_gap; \
+    if(prof_gap > SystemCoreClock / 48000u * 3u) ++prof_gap_late; } while(0)
 #define PROF_END(s) do { const uint32_t prof_now = DWT->CYCCNT; \
     prof_block[s] += prof_now - prof_mark; prof_mark = prof_now; } while(0)
 #else
@@ -8851,6 +8859,8 @@ static void AudioCallback(
         {
             prof_snapshot = prof_accum;
             prof_accum = ProfStats{};
+            prof_gap_max_seen = prof_gap_max; prof_gap_late_seen = prof_gap_late;
+            prof_gap_max = prof_gap_late = 0;
             prof_snapshot_ready = true;
         }
     }
@@ -9422,7 +9432,14 @@ int main(void)
 
     hw.Configure();
 
-    hw.Init();
+    // The Seed's 480 MHz mode (400 MHz otherwise): a fifth more time for
+    // every audio block. With a distortion model on, at any amount, the work
+    // per sample doubles, and at 400 MHz blocks then finished late on the
+    // board: a stream arriving at the audio input came out gritty the moment
+    // Mackie, Tube or RAT was at 1%, even with no kick playing. Only the CPU
+    // and bus clocks change; audio, SDRAM and QSPI run from their own PLLs,
+    // and every budget here is worked out from SystemCoreClock.
+    hw.Init(true);
     InitEuroOutputs();
 
 
@@ -9559,6 +9576,11 @@ int main(void)
             str("MHz budget="); num(SystemCoreClock / 48000u);
             str(" overruns="); num(audio_overruns);
             str(" sheds="); num(character_sheds);
+            // 24000 blocks should take 1000 ms and no wait should pass 1000/1000.
+            { static uint32_t last_ms = 0; const uint32_t now_ms = System::GetNow();
+              str(" ms="); num(now_ms - last_ms); last_ms = now_ms; }
+            str(" wait_max="); num(uint32_t(uint64_t(prof_gap_max_seen) * 1000u / (SystemCoreClock / 48000u * 2u)));
+            str("/1000 late_blocks="); num(prof_gap_late_seen);
             str(" extin="); str(ext_sidechain.on ? "on" : "off");
             str(" gate="); str(external_input_gate.open ? "open" : "shut");
             str(" mackie="); num(uint32_t(macro_mackie_amount * 127.f));
