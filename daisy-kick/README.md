@@ -183,78 +183,48 @@ See [KICK_MENU2.md](../KICK_MENU2.md), the current
 [analysis and auditions](analysis/reverb/README.md), and
 [host harness](host/README.md). Earlier `analysis/coherent/` is historical.
 
-## GESTALT on the audio input
+## EXT IN: the audio input, ducked by the kick
 
-EXT IN can be destroyed by GESTALT: RADS (Geiger Counter-style wave table
-destruction: an 8-bit converter into one of 512 wave tables, with sample rate
-reduction) into PUMP (an SP-303 Vinyl Sim-style levelling compressor with a
-soft saturator). It is
-[GESTALT for Digitakt 1.0](https://github.com/ClaidArremer/digitakt-gestalt)
-by Robbie (GPL-2.0-or-later), its `rads.c` and `pump.c` (kept in
-`vendor/gestalt`) rearranged in `effects/Gestalt.h` to run a sample at a time
-in mono; `test/gestalt/run.sh` checks every output sample against the original
-C, integer for integer. It sits right behind the input gate, so the clocked
-pump, the mix and EXT KICK all get the destroyed signal.
+The audio input goes through a sidechain compressor whose detector hears only
+the kick. Each kick turns the input down and it comes back afterwards; the
+kick itself is never processed by it. Input and kick are then mixed and leave
+by the same outputs, through KICK GAIN and the limiter:
 
-| CC (kick channel) | Control | Range |
+```
+inputs 1 + 2 -> gate -> sidechain compressor -> clocked PUMP --+
+                              ^ key                            |
+kick -> FX -> bus compressor -> trim --------------------------+-> KICK GAIN -> limiter -> outputs
+```
+
+SEQ-23 sends its controls on the Kick Seed's MIDI channel (`ExtInProtocol.h`):
+
+| CC | Control | Range |
 |---|---|---|
-| 11, 12 | TABLE, high then low 7 bits; applied on CC12 | 0 OFF, 1..512 |
-| 13 | DRIVE into the 8-bit converter | −12 to +51.5 dB, 24 = 0 dB |
-| 14 | SRR, sample rate reduction | 200 Hz to 48 kHz, 127 = off |
-| 15 | MIX, RADS dry/wet | 0..127 |
-| 16 | COMP: threshold, ratio and make-up together | 0 OFF, 1..127 |
-| 17 | REL: PUMP (fast) through GLUE to LEVEL (slow) | 0..127 |
-| 18 | WARM, saturation after the compressor | 0 OFF, 1..127 |
-| 19 | OUT, the chain's level | −32 to +6 dB, 64 = 0 dB |
+| 11 | on / off | 0..63 off, 64..127 on |
+| 12 | DEPTH, the kick level above which the input is turned down | 0 dBFS (never) .. -48 dBFS |
+| 13 | RATIO | 1.5:1 .. 20:1, 127 = limit (1 dB down per dB of kick) |
+| 14 | ATTACK | 0.5 .. 50 ms |
+| 15 | RELEASE | 20 ms .. 1 s |
+| 16 | IN LEVEL, the input's volume | 0 muted, 100 = 0 dB, 127 = +10.8 dB |
 
-Everything is off at boot, and then the input passes bit for bit. On SEQ-23,
-channel 7 becomes the effect's page: MENU 4, K1 press takes it from NONE to
-EXT RADS (it then sends no MIDI), MENU 1 is RADS, MENU 2 is PUMP.
+At boot the compressor is off and the input passes at unity, bit for bit. On
+SEQ-23, channel 7 becomes its page: MENU 4, K1 press takes channel 7 from NONE
+to EXT IN (it then sends no MIDI). MENU 1 shows the knobs: K1 DEPTH (press:
+on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL. Leaving the mode
+switches the compressor off and puts the input back at unity.
 
-GESTALT only ever works on the audio input, never on the kick. What it makes
-is muted by the input gate too (with a table on, RADS turns even digital
-silence into a full-scale thump each time TABLE moves), so with nothing at the
-sockets the kick leaves the Seed bit for bit the same whatever GESTALT is set
-to (`test/gestalt/kick_untouched.cpp`). The input, destroyed or not, joins the
-kick at the bus compressor's input: with the compressor on both are compressed
-together, with it off the input passes at unity, and both leave by the same
-outputs through KICK GAIN and the limiter. If the Seed runs out of time,
-GESTALT is dropped for 2 s (the input passes clean) before the kick's
-character is.
-
-PUMP is a master compressor in the original: the drums are in what it
-measures, and that is what makes it pump. Here only the input passes through
-it, so the kick (as it leaves at unity gain) is handed to its detector beside
-the input. Each kick brings the input down and it swells back at the speed REL
-sets; the kick is never touched by it. With no kick playing it only levels
-the input, with COMP's make-up gain.
+The detector takes the kick as it leaves at unity gain (after its own bus
+compressor, before KICK GAIN), as the largest peak of the last 18 to 27 ms, so
+the gain does not ripple at the kick's pitch. With no kick playing the input is
+not compressed at all. The gain computer runs every 16 samples and the gain is
+ramped in between: about 3 instructions a sample on an emulated Cortex-M7 (not
+measured on the board). `test/ext_in/run.sh` checks it in the firmware's audio
+callback, including that the kick is the same sample for sample whatever
+arrives at the input.
 
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
 builds a bench firmware that prints cycle counts per stage on USB serial once
 a second (it leaves the unused SPI and USB host drivers out to fit).
-
-The 512 wave tables are 131,072 bytes, the size of the Seed's whole internal
-flash, so they live in its QSPI flash chip (offset 0x700000, 16-byte header
-and checksum; `effects/GestaltTables.h`). **Each Kick Seed needs them written
-once**, before RADS can do anything:
-
-```sh
-make -C daisy-kick/gestalt-tables          # then flash build/gestalt_tables.bin by DFU
-```
-
-Let it run for a few seconds and read the Seed's LED: a slow, even blink (1 s
-on, 1 s off) means written and verified; a fast flicker means it failed. Then
-flash the kick firmware as usual. DFU updates of the kick firmware never touch
-the QSPI chip, so this is not repeated. Without the tables TABLE does nothing
-and PUMP still works.
-
-Cost: 6.8 KB of flash (the image is 128,708 of 131,072 bytes), under 2 KB of
-RAM, and on an emulated Cortex-M7 about 160 cycles a sample on average and
-320 in the worst 2-sample block, of 8,333: the kick's worst case goes from 69 %
-to 73 % of the budget. Not measured on the board.
-
-Because GESTALT is GPL-2.0-or-later, a kick firmware built with it can only be
-passed on under the GPL, with its source.
 
 ## MIDI and scheduling reliability
 

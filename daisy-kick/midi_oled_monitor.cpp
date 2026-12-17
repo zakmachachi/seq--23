@@ -14,9 +14,7 @@
 #include "effects/HeldFxEngine.h"
 #include "effects/KickBpfLfo.h"
 #include "../include/SoftSynthProtocol.h"
-#include "../include/GestaltProtocol.h"
-#include "effects/GestaltTables.h"
-#include "effects/Gestalt.h"
+#include "../include/ExtInProtocol.h"
 
 using namespace daisy;
 
@@ -37,11 +35,6 @@ static volatile uint32_t audio_max_cycles = 0, audio_overruns = 0;
 static bool character_shed_active = false;
 static uint32_t character_shed_until_ms = 0;
 static volatile uint32_t character_sheds = 0;
-// GESTALT on the audio input is dropped before the kick's character is: the
-// input then passes clean for a moment and the kick keeps its sound.
-static bool gestalt_shed_active = false;
-static uint32_t gestalt_shed_until_ms = 0;
-static volatile uint32_t gestalt_sheds = 0;
 
 // USB serial diagnostics (Seed micro-USB, 1 line per second; set this true
 // and build with OPT=-Os, at -O2 it does not fit in flash). Measures what
@@ -166,14 +159,6 @@ static constexpr float PI =
 // out of the mix instead.
 static constexpr float EXTERNAL_INPUT_1_GAIN = 1.00f;
 static InputGate external_input_gate;
-// GESTALT (RADS wave table destruction into the PUMP compressor) on EXT IN,
-// right behind the gate: everything after it, EXT KICK included, gets the
-// destroyed signal. CC11..19 (GestaltProtocol.h); all off until SEQ-23's
-// channel 7 is put in its EXT RADS mode. See effects/Gestalt.h.
-static gestalt::Engine gestalt_engine;
-// The kick as it leaves at unity gain, one sample ago: what GESTALT's
-// compressor measures beside the input, so that the kick pumps the input.
-static float gestalt_kick_key = 0.0f;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
 // gate: a source on either socket is heard, and one on input 1 alone is at
 // the level it always was. (Input 2 used to be muted because its socket
@@ -4713,8 +4698,8 @@ static RatKneeAdaa rat_knee;
                            amount = threshold, CC69 enable). Its gain is a
                            smoothed control signal, so the VCA multiply is
                            not a waveshaper and needs no oversampling.
-     x OUTPUT_KICK_TRIM, x line gain (CC53). EXT IN (after GESTALT) is added
-                           to the kick at the compressor's input.
+     x OUTPUT_KICK_TRIM, + EXT IN (ducked by the kick, see
+                           ExtSidechainCompressor), x line gain (CC53)
      OutputLimiterCeiling  look-ahead peak limiter at 48 kHz, a soft ceiling
                            behind it as a guard, then a final clamp at 1.0
                            that the tests show is never reached.
@@ -4848,6 +4833,102 @@ static KickBusCompressor kick_bus_compressor;
 
 // Look-ahead peak limiter + guard ceiling. Zero defaults (Reset() sets the
 // unity gains) so the object, with its delay lines, stays in .bss.
+/* EXT IN sidechain compressor (ExtInProtocol.h, CC11..16).
+ *
+ * The audio input, ducked by the kick: the detector hears only the kick (the
+ * key), the gain is applied only to the input. The kick is never processed
+ * here. Off (the power-on state) with LEVEL at 0 dB the gain is exactly 1 and
+ * the input passes bit for bit.
+ *
+ * The Seed has little time to spare, so the gain computer runs once every 16
+ * samples (3 kHz) and the gain is ramped in between; per sample it costs a
+ * compare, an add and a multiply.
+ *   detector   the kick's largest peak of the last 18..27 ms (three 9 ms
+ *              buckets), so the gain does not ripple at the kick's pitch
+ *   curve      DEPTH is the threshold, RATIO the slope, 6 dB soft knee
+ *   ballistics ATTACK and RELEASE smooth the gain reduction in dB
+ */
+struct ExtSidechainCompressor
+{
+    static constexpr uint32_t CONTROL_SAMPLES = 16;
+    static constexpr uint32_t BUCKET_TICKS = 27;            // 9 ms
+    static constexpr float KNEE = 1.0f;                     // 6 dB, in log2 units
+    // Settings, written by the MIDI handler.
+    volatile bool on = false;
+    volatile float threshold = 0.0f;                        // log2 of full scale
+    volatile float slope = 0.75f, attack_a = 0.15f, release_a = 0.0022f;
+    volatile float level = 1.0f;
+    // State, audio callback only.
+    float peak[3] = {0.0f, 0.0f, 0.0f}, block_peak = 0.0f;
+    uint32_t tick = 0, bucket_age = 0;
+    int bucket = 0;
+    float reduction = 0.0f;                                 // log2 units, >= 0
+    float gain = 1.0f, gain_goal = 1.0f, gain_step = 0.0f;
+    void Reset()
+    {
+        peak[0] = peak[1] = peak[2] = block_peak = 0.0f;
+        tick = bucket_age = 0; bucket = 0;
+        reduction = 0.0f;
+        gain = gain_goal = level; gain_step = 0.0f;
+    }
+    void SetAttackMs(float ms) { attack_a = Coefficient(ms); }
+    void SetReleaseMs(float ms) { release_a = Coefficient(ms); }
+    static float Coefficient(float ms)
+    {
+        return -expm1f(-(float(CONTROL_SAMPLES) * 1000.0f / SAMPLE_RATE) / ms);
+    }
+    /* Gain reduction now, in dB (for diagnostics and tests). */
+    float ReductionDb() const { return reduction * 6.0206f; }
+    void Control()
+    {
+        if(block_peak > peak[bucket]) peak[bucket] = block_peak;
+        block_peak = 0.0f;
+        const float envelope = fmaxf(fmaxf(peak[0], peak[1]), peak[2]);
+        if(++bucket_age >= BUCKET_TICKS)
+        {
+            bucket_age = 0;
+            bucket = bucket == 2 ? 0 : bucket + 1;
+            peak[bucket] = 0.0f;
+        }
+        float target = 0.0f;
+        if(on && envelope > 1e-5f)
+        {
+            const float over = FastLog2(envelope) - threshold;
+            if(over >= 0.5f * KNEE)
+                target = slope * over;
+            else if(over > -0.5f * KNEE)
+            {
+                const float k = over + 0.5f * KNEE;
+                target = slope * k * k / (2.0f * KNEE);
+            }
+        }
+        reduction += (target - reduction) * (target > reduction ? attack_a : release_a);
+        if(target == 0.0f && reduction < 1e-4f) reduction = 0.0f;
+        const float lvl = level;
+        // The ramp lands on its goal exactly, so a steady gain is steady.
+        gain = gain_goal;
+        gain_goal = reduction > 0.0f ? lvl * FastExp2(-reduction) : lvl;
+        gain_step = (gain_goal - gain) * (1.0f / float(CONTROL_SAMPLES));
+    }
+    /* x: the input. key: the kick. */
+    inline float Process(float x, float key)
+    {
+        const float magnitude = fabsf(key);
+        if(magnitude > block_peak) block_peak = magnitude;
+        if(++tick >= CONTROL_SAMPLES)
+        {
+            tick = 0;
+            Control();
+        }
+        else
+            gain += gain_step;
+        return x * gain;
+    }
+};
+static ExtSidechainCompressor ext_sidechain;
+// The kick as it leaves at unity gain (before KICK GAIN), one sample ago.
+static float ext_sidechain_key = 0.0f;
+
 struct OutputLimiterCeiling
 {
     static constexpr float LIMIT = 0.891f;        // -1 dBFS (sample and half-sample peaks)
@@ -7355,7 +7436,6 @@ static void ServiceMacroFxButtonHold()
 }
 
 
-static uint8_t gestalt_table_hi=0;
 static bool HandleSixMacroCC(
     uint8_t cc,
     uint8_t value)
@@ -7371,20 +7451,12 @@ static bool HandleSixMacroCC(
 
     switch(cc)
     {
-        case gestalt::TABLE_HI: gestalt_table_hi=value; return true;
-        case gestalt::TABLE_LO:
-        {
-            const int table=(int(gestalt_table_hi)<<7)|value;
-            gestalt_engine.table=table>int(gestalt::TABLE_MAX)?int(gestalt::TABLE_MAX):table;
-            return true;
-        }
-        case gestalt::DRIVE: gestalt_engine.drive=value; return true;
-        case gestalt::SRR: gestalt_engine.srr=value; return true;
-        case gestalt::MIX: gestalt_engine.mix=value; return true;
-        case gestalt::COMP: gestalt_engine.comp=value; return true;
-        case gestalt::REL: gestalt_engine.rel=value; return true;
-        case gestalt::WARM: gestalt_engine.warm=value; return true;
-        case gestalt::OUT: gestalt_engine.out=value; return true;
+        case extin::ENABLE: ext_sidechain.on=value>=64; return true;
+        case extin::DEPTH: ext_sidechain.threshold=extin::ThresholdDb(value)*(1.f/6.0206f); return true;
+        case extin::RATIO: ext_sidechain.slope=extin::Slope(value); return true;
+        case extin::ATTACK: ext_sidechain.SetAttackMs(extin::AttackMs(value)); return true;
+        case extin::RELEASE: ext_sidechain.SetReleaseMs(extin::ReleaseMs(value)); return true;
+        case extin::LEVEL: ext_sidechain.level=value?powf(10.f,extin::LevelDb(value)*.05f):0.f; return true;
         case 90: fx_bar_reset_mask=(fx_bar_reset_mask&~127u)|(value&127); return true;
         case 91: fx_bar_reset_mask=(fx_bar_reset_mask&127u)|((value&7u)<<7); return true;
         case 93: external_pitch_ratio=powf(2.f,(int(value)-64)/(value<64?64.f:63.f)); return true;
@@ -8382,7 +8454,6 @@ static void AudioCallback(
 
     const uint32_t block_now_ms = System::GetNow();
     character_shed_active = int32_t(character_shed_until_ms - block_now_ms) > 0;
-    gestalt_shed_active = int32_t(gestalt_shed_until_ms - block_now_ms) > 0;
 
     const bool quarter_edge = perf_quarter_pending;
     held_fx_engine.BeginBlock(held_fx_control, block_now_ms, midi_running,
@@ -8546,17 +8617,9 @@ static void AudioCallback(
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
-        // GESTALT belongs to the jack alone. With a table on, RADS turns even
-        // digital silence into a full-scale thump whenever TABLE moves, so
-        // what it makes is muted by the same gate: nothing at the jack is
-        // exact silence here whatever GESTALT is set to, and the kick is
-        // untouched.
-        if(!gestalt_shed_active)
-        {
-            external = gestalt_engine.Process(external, gestalt_kick_key);
-            if(gestalt_engine.Active())
-                external *= external_input_gate.gain;
-        }
+        // The kick ducks the input (EXT IN sidechain compressor); off, and
+        // at 0 dB, it passes bit for bit.
+        external = ext_sidechain.Process(external, ext_sidechain_key);
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
         KickVoiceOut voice, previous_voice;
@@ -8734,20 +8797,17 @@ static void AudioCallback(
         }
         output_sample += overlay_high;
         PROF_END(PROF_FX);
-        // Output stage (see KICK OUTPUT STAGE): EXT IN joins the kick, then
-        // bus compressor, fixed trim, line gain and the limiter/ceiling. EXT
-        // IN (with GESTALT and its clocked pump) is a live passthrough when
-        // EXT KICK is off: no kick-only FX touches it, and it meets the kick
-        // at the compressor's input, so the compressor works on both
-        // together. It is scaled so that it leaves at unity after the trim.
-        gestalt_kick_key = output_sample * OUTPUT_KICK_TRIM *
-                           (1.0f - external_kick_mode_mix);
-        output_sample += external_pumped * (1.0f - external_kick_mode_mix) *
-                         (1.0f / OUTPUT_KICK_TRIM);
+        // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim,
+        // EXT IN, line gain, then the limiter/ceiling. EXT IN is a live
+        // passthrough when EXT KICK is off: the kick ducks it (the sidechain
+        // compressor and the clocked pump), but no kick-only FX or the bus
+        // compressor touches it, and it never touches the kick.
         output_sample = kick_bus_compressor.Process(output_sample,
             kick_comp_amount, kick_comp_enabled);
         PROF_END(PROF_COMP);
         output_sample *= OUTPUT_KICK_TRIM;
+        ext_sidechain_key = output_sample * (1.0f - external_kick_mode_mix);
+        output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
         output_sample = output_limiter.Process(output_sample);
         PROF_END(PROF_LIMIT);
@@ -8804,16 +8864,8 @@ static void AudioCallback(
         if(++near_deadline_blocks >= 8u)
         {
             near_deadline_blocks = 0;
-            if(gestalt_engine.Active() && !gestalt_shed_active)
-            {
-                gestalt_shed_until_ms = block_now_ms + 2000u;
-                ++gestalt_sheds;
-            }
-            else
-            {
-                character_shed_until_ms = block_now_ms + 2000u;
-                ++character_sheds;
-            }
+            character_shed_until_ms = block_now_ms + 2000u;
+            ++character_sheds;
         }
     }
     else if(near_deadline_blocks)
@@ -9305,6 +9357,8 @@ static void ResetAudioDspState()
 {
     ResetEuroOutputs();
     external_input_gate.Reset();
+    ext_sidechain.Reset();
+    ext_sidechain_key = 0.0f;
     kick_voice.Reset();
     kick_overlay_voice.Reset();kick_overlay_previous.Reset();
     kick_overlay_handoff_age=kick_overlay_attack_age=RAW_909_RETRIGGER_SAMPLES;
@@ -9370,12 +9424,6 @@ int main(void)
 
     hw.Init();
     InitEuroOutputs();
-#if defined(__arm__)
-    // GESTALT's wave tables, if daisy-kick/gestalt-tables has put them in the
-    // QSPI flash (hw.Init leaves it memory-mapped). Without them RADS is off.
-    gestalt_engine.SetTables(gestalt::FindTables(
-        hw.qspi.GetData(gestalt::TABLES_QSPI_OFFSET)));
-#endif
 
 
     /*
@@ -9492,7 +9540,6 @@ int main(void)
          * ====================================================
          */
         ServiceMidi();
-        gestalt_engine.Sync();
 #if KICK_CPU_PROFILE && defined(__arm__)
         if(prof_snapshot_ready)
         {
@@ -9512,8 +9559,7 @@ int main(void)
             str("MHz budget="); num(SystemCoreClock / 48000u);
             str(" overruns="); num(audio_overruns);
             str(" sheds="); num(character_sheds);
-            str(" gestalt_sheds="); num(gestalt_sheds);
-            str(" gestalt="); str(gestalt_engine.Active() ? "on" : "off");
+            str(" extin="); str(ext_sidechain.on ? "on" : "off");
             str(" gate="); str(external_input_gate.open ? "open" : "shut");
             str(" mackie="); num(uint32_t(macro_mackie_amount * 127.f));
             str(" tube="); num(uint32_t(macro_tube_amount * 127.f));
@@ -9570,14 +9616,12 @@ int main(void)
             str(" | line="); num(micro(param_line_gain));
             str(" comp="); num(kick_comp_enabled ? int(kick_comp_amount * 127.f) : -1);
             str(" extkick="); num(external_kick_mode_target ? 1 : 0);
-            str(" | gestalt tables="); num(gestalt_engine.HasTables() ? 1 : 0);
-            str(" table="); num(gestalt_engine.table); str(" drive="); num(gestalt_engine.drive);
-            str(" mix="); num(gestalt_engine.mix); str(" comp="); num(gestalt_engine.comp);
-            str(" out="); num(gestalt_engine.out);
+            str(" | sidechain "); str(ext_sidechain.on ? "on" : "off");
+            str(" level="); num(micro(ext_sidechain.level));
+            str(" duck_db="); num(int(ext_sidechain.ReductionDb()));
             str(" | cpu_max="); num(int(d.max_cycles * 1000ull / budget));
             str("/1000 overruns="); num(int(audio_overruns));
             str(" sheds="); num(int(character_sheds));
-            str(" gestalt_sheds="); num(int(gestalt_sheds));
             str(" uart_err="); num(int(midi_uart_errors));
             str("\r\n");
             hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));

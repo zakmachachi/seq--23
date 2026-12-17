@@ -11,7 +11,7 @@
 #include "SoftSynthProtocol.h"
 #include "MotifPages.h"
 #include "MicroTiming.h"
-#include "GestaltProtocol.h"
+#include "ExtInProtocol.h"
 #include <EEPROM.h>
 // OLED
 #include <Wire.h>
@@ -300,29 +300,28 @@ class SimpleSequencer {
     bool synthMidiChannelInUse(uint8_t midiCh,uint8_t except) const;
     bool assignSynthMidiChannel(uint8_t ch);
     void cycleAudioMachine(uint8_t ch);
-    // GESTALT (GestaltProtocol.h): row 7 can become EXT RADS, the Kick Seed's
-    // audio-input RADS into PUMP. Its steps then send no MIDI at all; MENU 1 is
-    // RADS and MENU 2 is PUMP. K1 press on MENU 4 enters it, the first stop
-    // of row 7's audio cycle (NONE -> EXT RADS -> ACID -> HOOVER -> SCREECH).
-    static const uint8_t GESTALT_ROW = 6;
-    static const uint16_t GESTALT_ALL = 0x1FF;   // every CC, TABLE_HI first
-    static const uint16_t GESTALT_OFF = 0x1A3;   // TABLE pair, COMP, WARM, OUT
-    volatile bool gestaltMode = false;
-    uint16_t gestaltTable = gestalt::DEFAULT_TABLE; // 0 OFF, 1..512
-    // CC13..19: DRIVE, SRR, MIX, COMP, REL, WARM, OUT.
-    uint8_t gestaltValue[7] = {gestalt::DEFAULT_DRIVE, gestalt::DEFAULT_SRR, gestalt::DEFAULT_MIX,
-                               gestalt::DEFAULT_COMP, gestalt::DEFAULT_REL, gestalt::DEFAULT_WARM,
-                               gestalt::DEFAULT_OUT};
-    uint16_t gestaltPending = 0; // bit i: CC TABLE_HI+i still owed to the Seed
-    bool gestaltRow(uint8_t ch) const { return ch == GESTALT_ROW && gestaltMode; }
-    bool gestaltRadsPage() const { return activeMenu == 1 && gestaltRow(selectedChannel); }
-    bool gestaltPumpPage() const { return activeMenu == 6 && gestaltRow(selectedChannel); }
-    uint8_t gestaltWireValue(uint8_t i) const;
-    void queueGestaltCC(uint16_t mask);
-    void flushGestaltCC();
-    void adjustGestalt(uint8_t pot, int ticks);
-    void gestaltText(uint8_t row, char* name, char* value, char* note) const;
-    void drawGestaltView(Adafruit_SH1106G& d, bool focus);
+    // EXT IN (ExtInProtocol.h): channel 7 can become the page of the Kick
+    // Seed's audio input, which the kick ducks through a sidechain compressor.
+    // Its steps then send no MIDI at all, and MENU 1 (and MENU 2) show the
+    // compressor's knobs. K1 press on MENU 4 enters it, the first stop of
+    // channel 7's audio cycle (NONE -> EXT IN -> ACID -> HOOVER -> SCREECH).
+    static const uint8_t EXTIN_ROW = 6;
+    static const uint8_t EXTIN_ALL = 0x3F;   // every CC, ENABLE first
+    static const uint8_t EXTIN_OFF = 0x21;   // ENABLE and LEVEL
+    volatile bool extInMode = false;
+    bool extInOn = true;                     // K1 press: the compressor itself
+    // CC12..16: DEPTH, RATIO, ATTACK, RELEASE, LEVEL.
+    uint8_t extInValue[5] = {extin::DEFAULT_DEPTH, extin::DEFAULT_RATIO, extin::DEFAULT_ATTACK,
+                             extin::DEFAULT_RELEASE, extin::DEFAULT_LEVEL};
+    uint8_t extInPending = 0; // bit i: CC ENABLE+i still owed to the Seed
+    bool extInRow(uint8_t ch) const { return ch == EXTIN_ROW && extInMode; }
+    bool extInPage() const { return (activeMenu == 1 || activeMenu == 6) && extInRow(selectedChannel); }
+    uint8_t extInWireValue(uint8_t i) const;
+    void queueExtInCC(uint8_t mask);
+    void flushExtInCC();
+    void adjustExtIn(uint8_t pot, int ticks);
+    void extInText(uint8_t row, char* name, char* value, char* note) const;
+    void drawExtInView(Adafruit_SH1106G& d, bool focus);
     void syncKickHeldControls(uint8_t ch);
     void syncAudioMachine(uint8_t ch);
     volatile uint8_t synthCCValue[NUM_CHANNELS][128]={};
@@ -716,11 +715,13 @@ class SimpleSequencer {
       uint8_t savedKickTime;  // KICK TIME 0..127, 64 = 0 ms (+/-20 ms)
       uint8_t savedAcidTime;  // ACID TIME 0..127, 64 = 0 ms
       uint8_t savedStepMode;  // 0 LIVE STEPS, 1 KICK MODE
-      // v27: GESTALT, appended. Mode 1 = row 7 is EXT RADS; TABLE 0..512 as
-      // two bytes so no padding moves; then CC13..19 as gestaltValue[].
-      uint8_t savedGestaltMode;
-      uint8_t savedGestaltTableLo, savedGestaltTableHi;
-      uint8_t savedGestaltValue[7];
+      // v28: EXT IN, in the ten bytes v27 appended for GESTALT (removed).
+      // Mode 1 = channel 7 is EXT IN (the same byte as v27's mode); then the
+      // compressor's on/off and CC12..16 as extInValue[].
+      uint8_t savedExtInMode;
+      uint8_t savedExtInOn;
+      uint8_t savedExtInValue[5];
+      uint8_t savedExtInSpare[3];
       // v16: the mix page's third slot is TAIL ATTACK (was the Tube gain);
       // no new fields, only a new meaning for an old one.
     };
