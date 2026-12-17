@@ -14,14 +14,21 @@
 //      passes at IN LEVEL. LEVEL 0 mutes, 100 is unity, 127 is +10.8 dB.
 //   5. The duck follows a kick's hit, not its length: a kick that is still
 //      loud when the next one arrives (DECAY at its top, with and without
-//      Mackie at its top) ducks the input as deep as a short one and lets it
-//      back as far before the next kick.
+//      Mackie at its top) ducks the input on the hit and lets it back as far
+//      as a short one does before the next kick.
+//   6. KICK GAIN is the kick's level, not the input's.
+//   7. SC HPF. AUTO sits 3 times above the kick's note. With the compressor
+//      at its hardest and a kick that never dies away, the input still comes
+//      back before the next hit in AUTO; and with the high-pass at its
+//      lowest, where the sub is heard in full, the steady kick stops
+//      counting and the input is not held down either.
+//   8. The gain does not ripple at the kick's pitch while a long kick rings.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
-// The audio input pathway is parked in the firmware (KICK_AUDIO_IN 0); this
-// test covers it, so it builds the firmware with the pathway on.
+// This test covers the audio input pathway, so it builds the firmware with
+// the pathway on whatever the firmware's own default is.
 #define KICK_AUDIO_IN 1
 #define main firmware_main
 #include "../../daisy-kick/midi_oled_monitor.cpp"
@@ -38,9 +45,10 @@ static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, v); }
 
 struct Setup { int on = 0, depth = extin::DEFAULT_DEPTH, ratio = extin::DEFAULT_RATIO, attack = extin::DEFAULT_ATTACK,
                release = extin::DEFAULT_RELEASE, level = extin::DEFAULT_LEVEL; bool send = true;
+               int hpf = extin::DEFAULT_SC_HPF, note = 36;
                int decay = -1, mackie = -1;      // sent only when set (the long-kick check)
                int gain = 64; };                 // KICK GAIN (the last check)
-struct Render { std::vector<float> out, kick; };
+struct Render { std::vector<float> out, kick, gain; float hpf_hz = 0; };
 static const size_t PERIOD = 19200;            // a kick every 400 ms
 static const size_t HIT = PERIOD * 12;         // the strike at 4.8 s
 
@@ -57,21 +65,23 @@ static Render Session(const Setup& s, double tone, bool kicks = true)
     {
         CC(extin::ENABLE, s.on ? 127 : 0); CC(extin::DEPTH, s.depth); CC(extin::RATIO, s.ratio);
         CC(extin::ATTACK, s.attack); CC(extin::RELEASE, s.release); CC(extin::LEVEL, s.level);
+        CC(extin::SC_HPF, s.hpf);
     }
     Render r;
     float input[2], silence[2] = {0, 0}, l[2], rr[2];
     const float* in[2] = {input, silence}; float* out[2] = {l, rr};
     for(size_t n = 0; n < 48000 * 6; ++n)
     {
-        if(kicks && n % PERIOD == 0) Midi(0x90 | MIDI_CHANNEL_KICK, 36, 110);
-        if(kicks && n % PERIOD == PERIOD / 2) Midi(0x80 | MIDI_CHANNEL_KICK, 36, 0);
+        if(kicks && n % PERIOD == 0) Midi(0x90 | MIDI_CHANNEL_KICK, s.note, 110);
+        if(kicks && n % PERIOD == PERIOD / 2) Midi(0x80 | MIDI_CHANNEL_KICK, s.note, 0);
         input[0] = float(tone * sin(2 * 3.14159265358979 * 997 * double(g_samples) / 48000.0));
         // one sample at a time, to read the kick ahead of the mix every sample
         const float* in1[2] = {input, silence};
         hw.callback(in1, out, 1);
-        r.out.push_back(l[0]); r.kick.push_back(ext_sidechain_key);
+        r.out.push_back(l[0]); r.kick.push_back(ext_sidechain_key); r.gain.push_back(ext_sidechain.gain);
         ++g_samples; daisy::System::now_ms = uint32_t(g_samples * 1000ull / 48000ull);
     }
+    r.hpf_hz = ext_sidechain.HpfHz();
     return r;
 }
 static size_t Differ(const std::vector<float>& a, const std::vector<float>& b)
@@ -123,7 +133,7 @@ int main()
     {
         double d0, b0, d, b;
         Duck(on, d0, b0);
-        bool ok = d0 < -10.0 && d0 > -20.0 && b0 > -4.0;
+        bool ok = d0 < -5.0 && d0 > -12.0 && b0 > -2.0;
         printf("%s  defaults (threshold %.0f dBFS, %.1f:1, attack %.1f ms, release %.0f ms): a kick turns the input down %.1f dB; before the next kick it is back to %.1f dB\n",
                ok ? "PASS" : "FAIL", extin::ThresholdDb(on.depth), extin::Ratio(on.ratio), extin::AttackMs(on.attack),
                extin::ReleaseMs(on.release), d0, b0);
@@ -135,7 +145,7 @@ int main()
         fail |= !ok;
         s = on; s.ratio = 0; Duck(s, d, b); const double soft = d;
         s = on; s.ratio = 127; Duck(s, d, b); const double limit = d;
-        ok = soft > d0 + 3 && limit < d0 - 3;
+        ok = soft > d0 + 3 && limit < d0 - 1.5;
         printf("%s  RATIO 1.5:1 / default / limit: %.1f / %.1f / %.1f dB\n", ok ? "PASS" : "FAIL", soft, d0, limit);
         fail |= !ok;
         s = on; s.depth = 127; s.release = 0; Duck(s, d, b); const double fast = b;
@@ -181,8 +191,7 @@ int main()
             std::vector<float> input_part(r.out.size());
             for(size_t n = 0; n < r.out.size(); ++n) input_part[n] = r.out[n] - kick_only.out[n];
             const double back = Db(Tone(input_part, HIT + 16320, HIT + 18960), 0.1);
-            // (with Mackie at 127 the old output limiter added 1.1 dB to this duck)
-            const bool ok = tail > 0.2 && duck < -8.0 && back > b0 - 1.5;
+            const bool ok = tail > 0.2 && duck < -5.0 && back > b0 - 1.5;
             printf("%s  long kick (DECAY 127, Mackie %d; kick still at %.2f before the next one): the input goes down %.1f dB and is back to %.1f dB (short kick: %.1f dB)\n",
                    ok ? "PASS" : "FAIL", mackie, tail, duck, back, b0);
             fail |= !ok;
@@ -199,6 +208,55 @@ int main()
         const bool ok = d == 0 && ph > 1.5 * pl;
         printf("%s  KICK GAIN 20 / 110: the input alone is the same sample for sample (%zu differ); the kick peaks at %.3f / %.3f\n",
                ok ? "PASS" : "FAIL", d, pl, ph);
+        fail |= !ok;
+    }
+    // 7. SC HPF
+    {
+        Setup a = on, b = on; a.note = 36; b.note = 40;
+        const float ha = Session(a, 0.0).hpf_hz, hb = Session(b, 0.0).hpf_hz;
+        const double fa = 440.0 * pow(2.0, (36 - 69) / 12.0), fb = 440.0 * pow(2.0, (40 - 69) / 12.0);
+        Setup knob = on; knob.hpf = 64;
+        const float hk = Session(knob, 0.0).hpf_hz;
+        bool ok = fabs(ha - 3 * fa) < 0.5 && fabs(hb - 3 * fb) < 0.5 && fabs(hk - extin::ScHpfHz(64)) < 0.5;
+        printf("%s  SC HPF: AUTO is at %.1f Hz for note 36 (%.1f Hz) and %.1f Hz for note 40 (%.1f Hz); the knob at 64 puts it at %.0f Hz\n",
+               ok ? "PASS" : "FAIL", ha, fa, hb, fb, hk);
+        fail |= !ok;
+        // the hardest setting, a kick that never dies away, Mackie on and off
+        for(int mackie : {0, 127})
+            for(int hpf : {0, 1})
+            {
+                Setup s = on; s.depth = 127; s.ratio = 127; s.decay = 127; s.mackie = mackie; s.hpf = hpf;
+                const Render r = Session(s, 0.0);
+                double deepest = 0, before = 0, mean = 0, tail = 0;
+                for(size_t n = HIT; n < HIT + PERIOD; ++n){ deepest = fmin(deepest, Db(r.gain[n], 1)); mean += r.gain[n]; }
+                for(size_t n = HIT + 16320; n < HIT + 18960; ++n){ before = fmin(before, Db(r.gain[n], 1)); tail = fmax(tail, fabs(r.kick[n])); }
+                mean = Db(mean / PERIOD, 1);
+                // AUTO: the hit ducks hard and the input is back; at 40 Hz the
+                // sub is all the detector hears and it is steady: no hold.
+                ok = tail > 0.2 && before > -3.0 && (hpf == 0 ? deepest < -8.0 : mean > -3.0);
+                printf("%s  hardest setting, DECAY 127, Mackie %d, SC HPF %s (kick still at %.2f before the next one): deepest %.1f dB, %.1f dB just before the next kick, %.1f dB on average\n",
+                       ok ? "PASS" : "FAIL", mackie, hpf ? "40 Hz" : "AUTO", tail, deepest, before, mean);
+                fail |= !ok;
+            }
+    }
+    // 8. no ripple at the kick's pitch: 200..390 ms after the strike of a long
+    //    kick the gain only rises (it is letting go) and never dips again
+    {
+        double worst = 0;
+        for(int mackie : {0, 127})
+            for(int hpf : {0, 1, 40})
+            {
+                Setup s = on; s.depth = 127; s.decay = 127; s.mackie = mackie; s.hpf = hpf;
+                const Render r = Session(s, 0.0);
+                double top = -200;
+                for(size_t n = HIT + 9600; n < HIT + 18720; ++n)
+                {
+                    const double g = Db(r.gain[n], 1);
+                    top = fmax(top, g); worst = fmax(worst, top - g);
+                }
+            }
+        const bool ok = worst < 0.1;
+        printf("%s  while a long kick rings the input's gain never dips back by more than %.3f dB (6 cases)\n", ok ? "PASS" : "FAIL", worst);
         fail |= !ok;
     }
     return fail;

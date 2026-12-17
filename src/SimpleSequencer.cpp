@@ -593,7 +593,7 @@ void SimpleSequencer::cycleAudioMachine(uint8_t ch){
 // compressor is off and the input at unity, as the Seed boots.
 uint8_t SimpleSequencer::extInWireValue(uint8_t i) const {
   if(i==0)return extInMode&&extInOn?127:0;
-  if(i>5)return 0;
+  if(i>6)return 0;
   if(!extInMode&&uint8_t(extin::ENABLE+i)==extin::LEVEL)return extin::DEFAULT_LEVEL;
   return extInValue[i-1]&127;
 }
@@ -614,10 +614,10 @@ void SimpleSequencer::flushExtInCC(){
   }
 }
 
-// K1 DEPTH (press: on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL.
-// Only a change is sent.
+// K1 DEPTH (press: on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL,
+// K6 SC HPF (fully left: AUTO). Only a change is sent.
 void SimpleSequencer::adjustExtIn(uint8_t pot,int ticks){
-  if(!extInPage()||pot>4)return;
+  if(!extInPage()||pot>5)return;
   const uint8_t v=(uint8_t)constrain((int)extInValue[pot]+ticks,0,127);
   if(v==extInValue[pot])return;
   extInValue[pot]=v;queueExtInCC(uint8_t(1u<<(pot+1)));
@@ -644,6 +644,10 @@ void SimpleSequencer::extInText(uint8_t row,char* name,char* value,char* note) c
       if(!v[4])strcpy(value,"MUTE");
       else{const float db=extin::LevelDb(v[4]);char t[16];tenths(t,fabsf(db),"dB");snprintf(value,16,"%c%s",db<0?'-':'+',t);}
       break;
+    case 5:strcpy(name,"SC HPF");
+      if(!v[5]){strcpy(value,"AUTO");strcpy(note,"3x the kick note");}
+      else{snprintf(value,16,"%ldHz",lroundf(extin::ScHpfHz(v[5])));strcpy(note,"kick heard above");}
+      break;
     default:break;
   }
 }
@@ -664,7 +668,7 @@ void SimpleSequencer::drawExtInView(Adafruit_SH1106G& d,bool focus){
     }
     d.setCursor(0,57);d.print(extInOn?"K1 PRESS: OFF":"K1 PRESS: ON");
   }else{
-    uint8_t row=lastTouchedPot>=0&&lastTouchedPot<5?uint8_t(lastTouchedPot):0;
+    uint8_t row=lastTouchedPot>=0&&lastTouchedPot<6?uint8_t(lastTouchedPot):0;
     extInText(row,name,value,note);
     d.setCursor(2,1);d.print("EXT IN ");d.print(name);
     d.setTextSize(strlen(value)<=10?2:1);d.setCursor(2,16);d.print(value);d.setTextSize(1);
@@ -2463,7 +2467,8 @@ void SimpleSequencer::saveState() {
   data.savedExtInMode = extInMode ? 1 : 0;
   data.savedExtInOn = extInOn ? 1 : 0;
   for (uint8_t i = 0; i < 5; i++) data.savedExtInValue[i] = extInValue[i];
-  for (uint8_t i = 0; i < 3; i++) data.savedExtInSpare[i] = 0;
+  data.savedExtInSpare[0] = extInValue[5]; // SC HPF (0 = AUTO)
+  for (uint8_t i = 1; i < 3; i++) data.savedExtInSpare[i] = 0;
   data.savedKickPitch=kickPerformance.parameterValue(KickPerformance::PITCH);
   data.savedKickFx=kickPerformance.fxState();
   data.savedBpm = bpm;
@@ -2661,6 +2666,7 @@ void SimpleSequencer::loadState() {
       extInOn=!isV28||data.savedExtInOn!=0;
       for(uint8_t i=0;i<5;++i)
         extInValue[i]=isV28&&data.savedExtInValue[i]<=127?data.savedExtInValue[i]:defaults[i];
+      extInValue[5]=isV28&&data.savedExtInSpare[0]<=127?data.savedExtInSpare[0]:extin::DEFAULT_SC_HPF;
       if(extInMode)audioMachine[EXTIN_ROW]=AM_NONE; // EXT IN is channel 7's audio stop
     }
     Serial.println("State loaded from EEPROM (v10).");

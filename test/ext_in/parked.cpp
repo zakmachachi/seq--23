@@ -1,8 +1,8 @@
-// The audio input pathway is parked: in the firmware as it is built for the
-// Seed (KICK_AUDIO_IN 0), whatever arrives at the two inputs, and whatever the
+// The audio input pathway can be parked: in a firmware built with
+// -DKICK_AUDIO_IN=0, whatever arrives at the two inputs, and whatever the
 // EXT IN and EXT KICK CCs say, the output is bit for bit the kick alone.
-// run.sh also builds this file with the pathway on and compares the two
-// renders of the kick alone: parking the input does not change the kick.
+// run.sh builds this file both ways and compares the two renders of the kick
+// alone: the pathway, on or parked, does not change the kick.
 //
 // Usage: parked <file>   writes the kick-alone render (raw floats) to <file>
 #include <cmath>
@@ -33,6 +33,7 @@ static std::vector<float> Session(double tone, bool ext_in_on, bool ext_kick)
     CC(CC_KICK_COMP_AMOUNT, 0); CC(CC_KICK_COMP_ENABLE, 0); CC(CC_MIX_LINE_GAIN, 64);
     CC(CC_CHARACTER_MODEL, 0); CC(CC_MACKIE_AMOUNT, 100);
     CC(extin::ENABLE, ext_in_on ? 127 : 0); CC(extin::DEPTH, 127); CC(extin::RATIO, 127); CC(extin::LEVEL, 127);
+    CC(extin::SC_HPF, 64);
     CC(CC_MIX_EXT_KICK_MODE, ext_kick ? 127 : 0);
     std::vector<float> out_all;
     float a[2], b[2], l[2], r[2];

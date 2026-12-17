@@ -239,14 +239,13 @@ static constexpr float PI =
 // EXT IN back at unity (it was muted in software, which also left PUMP with
 // nothing to duck). The v1.4.0 input gate keeps an unplugged jack's pickup
 // out of the mix instead.
-/* The audio input pathway is parked: the inputs are not read and nothing of
- * them reaches the outputs, so the gate, the clocked PUMP, the EXT IN
- * sidechain compressor (CC11..16, still accepted, with no effect) and EXT
- * KICK have nothing to work on. The Seed then plays the kick alone. Build
- * with -DKICK_AUDIO_IN=1 to bring the pathway back as it was; the tests that
- * cover it do so. */
+/* The audio input pathway: the two inputs, their gate, the clocked PUMP, the
+ * EXT IN sidechain compressor (CC11..17) and EXT KICK. Built with
+ * -DKICK_AUDIO_IN=0 the pathway is parked: the inputs are not read, nothing
+ * of them reaches the outputs, the CCs are accepted with no effect and the
+ * Seed plays the kick alone (test/ext_in/parked.cpp covers that build). */
 #ifndef KICK_AUDIO_IN
-#define KICK_AUDIO_IN 0
+#define KICK_AUDIO_IN 1
 #endif
 /* Processor speed: 400 MHz (false) or the Seed's 480 MHz mode (true). At
  * 480 MHz the board's analogue output carried a static noise whenever the
@@ -4854,8 +4853,9 @@ static RatKneeAdaa rat_knee;
                            smoothed control signal, so the VCA multiply is
                            not a waveshaper and needs no oversampling.
      x OUTPUT_KICK_TRIM, x KICK GAIN (CC53): the kick is finished here
-     ExtSidechainCompressor  mixes EXT IN in, ducked by that finished kick's
-                           hit; KICK GAIN does not change the input's level
+     ExtSidechainCompressor  mixes EXT IN in, ducked by that finished kick
+                           heard through SC HPF; KICK GAIN does not change
+                           the input's level
    Nothing follows the mix: no limiter, no soft ceiling, no delay. A sample
    past full scale is clipped flat (OutputClip counts them).
    ============================================================ */
@@ -4977,67 +4977,139 @@ struct KickBusCompressor
 };
 static KickBusCompressor kick_bus_compressor;
 
-/* EXT IN sidechain compressor (ExtInProtocol.h, CC11..16).
+/* EXT IN sidechain compressor (ExtInProtocol.h, CC11..17).
  *
  * The audio input, ducked by the kick: the detector hears only the kick (the
  * key), the gain is applied only to the input. The kick is never processed
  * here. Off (the power-on state) with LEVEL at 0 dB the gain is exactly 1 and
  * the input passes bit for bit.
  *
- * The Seed has little time to spare, so the gain computer runs once every 16
- * samples (3 kHz) and the gain is ramped in between; per sample it costs a
- * compare, an add and a multiply.
- *   detector   the kick's largest peak of the last 18..27 ms (three 9 ms
- *              buckets), so the gain does not ripple at the kick's pitch
+ * What the detector hears decides how the ducking feels, so it is built for
+ * a kick that may be long, low and distorted:
+ *
+ *   SC HPF     the key goes through a 12 dB/octave high-pass first. The punch
+ *              of a kick is its sweep, well above the note it settles on; the
+ *              sub under it is the part that would otherwise hold the input
+ *              down from one hit to the next. AUTO (the default) puts the
+ *              high-pass 3 times above the kick's note (extin::ScHpfAutoHz),
+ *              which takes 19 dB off the settled fundamental; the knob sets
+ *              it by hand from 40 Hz to 2 kHz.
+ *   level      the power of the filtered key over the last 18..27 ms (three
+ *              9 ms buckets), so the gain does not ripple at the kick's
+ *              pitch. Power and not peak: a distorted tail gets through the
+ *              high-pass as one spike per edge, as tall as the hit itself but
+ *              with a fraction of its energy, and only the energy tells the
+ *              two apart. Power alone would be 10 ms late on a hit, so for a
+ *              kick's first 15 ms (fading over 5 more) the largest peak is
+ *              read as well and the louder of the two counts. The scale is a
+ *              sine's peak either way.
+ *   sustain    the level's average over about half a second. The threshold
+ *              is never lower than 3 dB above it, so a kick that never dies
+ *              away (DECAY at its top, a distortion on) cannot hold the input
+ *              down: whatever is steady stops counting and only the hit above
+ *              it ducks. With a short kick the average is far below DEPTH and
+ *              changes nothing.
  *   curve      DEPTH is the threshold, RATIO the slope, 6 dB soft knee
  *   ballistics ATTACK and RELEASE smooth the gain reduction in dB
+ *
+ * The Seed has little time to spare, so the gain computer runs once every 16
+ * samples (3 kHz) and the gain is ramped in between; per sample it costs the
+ * high-pass, a square, a compare, an add and a multiply.
  */
 struct ExtSidechainCompressor
 {
     static constexpr uint32_t CONTROL_SAMPLES = 16;
     static constexpr uint32_t BUCKET_TICKS = 27;            // 9 ms
     static constexpr float KNEE = 1.0f;                     // 6 dB, in log2 units
+    static constexpr float SUSTAIN_MARGIN = 0.5f;           // 3 dB, in log2 units
+    // 16 samples / 500 ms.
+    static constexpr float SUSTAIN_A = float(CONTROL_SAMPLES) / (0.5f * SAMPLE_RATE);
+    // Quieter than this is silence to the sustain average (the lowest
+    // threshold is -48 dBFS), so it finds a long kick within a second or two.
+    static constexpr float LEVEL_FLOOR = -10.0f;            // -60 dBFS, log2 units
+    static constexpr uint32_t ONSET_SAMPLES = 720, ONSET_FADE_SAMPLES = 240;
     // Settings, written by the MIDI handler.
     volatile bool on = false;
     volatile float threshold = 0.0f;                        // log2 of full scale
     volatile float slope = 0.75f, attack_a = 0.15f, release_a = 0.0022f;
     volatile float level = 1.0f;
+    volatile float hpf_hz = 0.0f;                           // 0: AUTO
     // State, audio callback only.
+    float kick_hz = 55.0f, tuned_hz = 0.0f;
+    float a1 = 1.0f, a2 = 0.0f, a3 = 0.0f, ic1 = 0.0f, ic2 = 0.0f;
     float peak[3] = {0.0f, 0.0f, 0.0f}, block_peak = 0.0f;
+    float power[3] = {0.0f, 0.0f, 0.0f}, block_power = 0.0f;
     uint32_t tick = 0, bucket_age = 0;
     int bucket = 0;
+    float key_level = LEVEL_FLOOR, sustain = LEVEL_FLOOR;   // log2 units
     float reduction = 0.0f;                                 // log2 units, >= 0
     float gain = 1.0f, gain_goal = 1.0f, gain_step = 0.0f;
     void Reset()
     {
         peak[0] = peak[1] = peak[2] = block_peak = 0.0f;
+        power[0] = power[1] = power[2] = block_power = 0.0f;
+        ic1 = ic2 = 0.0f;
         tick = bucket_age = 0; bucket = 0;
+        key_level = sustain = LEVEL_FLOOR;
         reduction = 0.0f;
         gain = gain_goal = level; gain_step = 0.0f;
+        Tune();
     }
     void SetAttackMs(float ms) { attack_a = Coefficient(ms); }
     void SetReleaseMs(float ms) { release_a = Coefficient(ms); }
+    // Called on every kick trigger with the note the kick settles on.
+    void SetFundamental(float hz) { kick_hz = hz; }
     static float Coefficient(float ms)
     {
         return -expm1f(-(float(CONTROL_SAMPLES) * 1000.0f / SAMPLE_RATE) / ms);
     }
     /* Gain reduction now, in dB (for diagnostics and tests). */
     float ReductionDb() const { return reduction * 6.0206f; }
+    /* Where the high-pass is now, in Hz (the knob's value, or AUTO's). */
+    float HpfHz() const { return tuned_hz; }
+    // 1 through a kick's first 15 ms, 0 from 20 ms on.
+    static inline float Onset(uint32_t kick_age_samples)
+    {
+        if(kick_age_samples < ONSET_SAMPLES) return 1.0f;
+        if(kick_age_samples >= ONSET_SAMPLES + ONSET_FADE_SAMPLES) return 0.0f;
+        return 1.0f - float(kick_age_samples - ONSET_SAMPLES) * (1.0f / float(ONSET_FADE_SAMPLES));
+    }
+    // The high-pass follows the knob, or the kick's note in AUTO. Only a
+    // change costs anything (a polynomial and a division).
+    void Tune()
+    {
+        const float knob = hpf_hz;
+        const float want = knob > 0.0f ? knob : extin::ScHpfAutoHz(kick_hz);
+        if(want == tuned_hz) return;
+        tuned_hz = want;
+        const float g = BankTan(PI * want / SAMPLE_RATE);
+        a1 = 1.0f / (1.0f + g * (g + 1.41421356f)); a2 = g * a1; a3 = g * a2;
+    }
     void Control()
     {
+        Tune();
         if(block_peak > peak[bucket]) peak[bucket] = block_peak;
-        block_peak = 0.0f;
-        const float envelope = fmaxf(fmaxf(peak[0], peak[1]), peak[2]);
+        power[bucket] += block_power;
+        block_peak = block_power = 0.0f;
+        const float largest = fmaxf(fmaxf(peak[0], peak[1]), peak[2]);
+        // Two whole buckets and what the running one holds so far.
+        const float samples = float((2u * BUCKET_TICKS + bucket_age + 1u) * CONTROL_SAMPLES);
+        const float mean_square = (power[0] + power[1] + power[2]) / samples;
+        // Both as a sine's peak, squared.
+        const float envelope_squared = fmaxf(largest * largest, 2.0f * mean_square);
         if(++bucket_age >= BUCKET_TICKS)
         {
             bucket_age = 0;
             bucket = bucket == 2 ? 0 : bucket + 1;
-            peak[bucket] = 0.0f;
+            peak[bucket] = power[bucket] = 0.0f;
         }
+        key_level = envelope_squared > 1e-12f
+            ? fmaxf(0.5f * FastLog2(envelope_squared), LEVEL_FLOOR) : LEVEL_FLOOR;
+        sustain += (key_level - sustain) * SUSTAIN_A;
         float target = 0.0f;
-        if(on && envelope > 1e-5f)
+        if(on && envelope_squared > 1e-10f)
         {
-            const float over = FastLog2(envelope) - threshold;
+            const float over = key_level - fmaxf(threshold, sustain + SUSTAIN_MARGIN);
             if(over >= 0.5f * KNEE)
                 target = slope * over;
             else if(over > -0.5f * KNEE)
@@ -5054,10 +5126,18 @@ struct ExtSidechainCompressor
         gain_goal = reduction > 0.0f ? lvl * FastExp2(-reduction) : lvl;
         gain_step = (gain_goal - gain) * (1.0f / float(CONTROL_SAMPLES));
     }
-    /* x: the input. key: the kick. */
-    inline float Process(float x, float key)
+    /* x: the input. key: the kick. onset: Onset() of the kick's age. */
+    inline float Process(float x, float key, float onset)
     {
-        const float magnitude = fabsf(key);
+        // The key's high-pass (a state-variable filter, Butterworth).
+        const float v3 = key - ic2;
+        const float v1 = a1 * ic1 + a2 * v3;
+        const float v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2.0f * v1 - ic1;
+        ic2 = 2.0f * v2 - ic2;
+        const float heard = key - 1.41421356f * v1 - v2;
+        block_power += heard * heard;
+        const float magnitude = fabsf(heard) * onset;
         if(magnitude > block_peak) block_peak = magnitude;
         if(++tick >= CONTROL_SAMPLES)
         {
@@ -5070,20 +5150,6 @@ struct ExtSidechainCompressor
     }
 };
 static ExtSidechainCompressor ext_sidechain;
-// The input is ducked by a kick's hit, not by its whole length. A long or
-// distorted kick stays above the threshold from one hit to the next, which
-// held the input down for good (measured on the board: 14.5 dB down with no
-// recovery, against 8.4 dB down and pumping with a short kick). The detector
-// therefore hears the kick only for its first 60 ms, fading out over the
-// next 20 ms; after that the input comes back at RELEASE whatever the tail
-// does. How deep the duck goes still follows the kick's own level.
-static constexpr uint32_t EXT_HIT_SAMPLES = 2880, EXT_HIT_FADE_SAMPLES = 960;
-static inline float ExtSidechainHit(uint32_t kick_age_samples)
-{
-    if(kick_age_samples < EXT_HIT_SAMPLES) return 1.0f;
-    if(kick_age_samples >= EXT_HIT_SAMPLES + EXT_HIT_FADE_SAMPLES) return 0.0f;
-    return 1.0f - float(kick_age_samples - EXT_HIT_SAMPLES) * (1.0f / float(EXT_HIT_FADE_SAMPLES));
-}
 // The finished kick (after KICK GAIN): what the EXT IN compressor listens to.
 static float ext_sidechain_key = 0.0f;
 
@@ -7532,6 +7598,7 @@ static bool HandleSixMacroCC(
         case extin::ATTACK: ext_sidechain.SetAttackMs(extin::AttackMs(value)); return true;
         case extin::RELEASE: ext_sidechain.SetReleaseMs(extin::ReleaseMs(value)); return true;
         case extin::LEVEL: ext_sidechain.level=value?powf(10.f,extin::LevelDb(value)*.05f):0.f; return true;
+        case extin::SC_HPF: ext_sidechain.hpf_hz=extin::ScHpfHz(value); return true;
         case 90: fx_bar_reset_mask=(fx_bar_reset_mask&~127u)|(value&127); return true;
         case 91: fx_bar_reset_mask=(fx_bar_reset_mask&127u)|((value&7u)<<7); return true;
         case 93: external_pitch_ratio=powf(2.f,(int(value)-64)/(value<64?64.f:63.f)); return true;
@@ -8658,6 +8725,7 @@ static void AudioCallback(
         // The restored Tube return notches out this hit's fundamental.
         macro_character_processor.SetFundamental(kick_frequency);
         macro_bpf_return_bank.SetFundamental(kick_frequency);
+        ext_sidechain.SetFundamental(kick_frequency);
         if(!external_kick_mode_target && !suppress_new_hit)
             TriggerKickVoice(last_velocity);
         macro_bpf_layer_count_latched = raw_held_kick_bpf ? 3 : macro_bpf_layer_count;
@@ -8913,7 +8981,7 @@ static void AudioCallback(
         PROF_END(PROF_FX);
         // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim
         // and KICK GAIN finish the kick. Only then does the EXT IN sidechain
-        // compressor mix the input in, keyed by that finished kick's hit:
+        // compressor mix the input in, keyed by that finished kick:
         // it is the last stage (nothing limits the mix after it; past full
         // scale the output clips). No kick-only FX,
         // the bus compressor or KICK GAIN touches the input (its level is
@@ -8928,7 +8996,8 @@ static void AudioCallback(
         const float external_share = 1.0f - external_kick_mode_mix;
         ext_sidechain_key = output_sample * external_share;
         const float external_ducked = external_share * ext_sidechain.Process(
-            external_pumped, ext_sidechain_key * ExtSidechainHit(raw_kick_age_samples));
+            external_pumped, ext_sidechain_key,
+            ExtSidechainCompressor::Onset(raw_kick_age_samples));
         output_sample += external_ducked;
 #else
         const float external_ducked = 0.0f;   // parked: the kick alone

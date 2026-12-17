@@ -185,13 +185,9 @@ See [KICK_MENU2.md](../KICK_MENU2.md), the current
 
 ## EXT IN: the audio input, ducked by the kick
 
-**Parked.** The whole audio-input pathway is switched off in the firmware as
-it is built (`KICK_AUDIO_IN 0` in `midi_oled_monitor.cpp`): the inputs are not
-read, nothing of them reaches the outputs, and the Seed plays the kick alone.
-The EXT IN CCs are still accepted and do nothing, so SEQ-23's channel 7
-EXT IN page has no effect; EXT KICK is ignored. Building with
-`-DKICK_AUDIO_IN=1` brings back everything described below, unchanged, and
-`test/ext_in/run.sh` keeps covering it that way.
+The pathway can be parked: `make OPT="-O2 -DKICK_AUDIO_IN=0"` builds a
+firmware that does not read the inputs at all and plays the kick alone (the
+EXT IN CCs are then accepted and do nothing, and EXT KICK is ignored).
 
 The audio input goes through a sidechain compressor whose detector hears only
 the kick. Each kick turns the input down and it comes back afterwards; the
@@ -201,7 +197,7 @@ compressor mixes the input in, and nothing follows it:
 
 ```
 inputs 1 + 2 -> gate -> clocked PUMP -> sidechain compressor --+
-                                              ^ key            |
+                                              ^ key, SC HPF    |
 kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> outputs
 ```
 
@@ -240,29 +236,64 @@ SEQ-23 sends its controls on the Kick Seed's MIDI channel (`ExtInProtocol.h`):
 | 14 | ATTACK | 0.5 .. 50 ms |
 | 15 | RELEASE | 20 ms .. 1 s |
 | 16 | IN LEVEL, the input's volume | 0 muted, 100 = 0 dB, 127 = +10.8 dB |
+| 17 | SC HPF, the high-pass the detector hears the kick through | 0 AUTO, 1 = 40 Hz .. 127 = 2 kHz |
 
 At boot the compressor is off and the input passes at unity, bit for bit. On
 SEQ-23, channel 7 becomes its page: MENU 4, K1 press takes channel 7 from NONE
 to EXT IN (it then sends no MIDI). MENU 1 shows the knobs: K1 DEPTH (press:
-on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL. Leaving the mode
-switches the compressor off and puts the input back at unity.
+on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL, K6 SC HPF (fully left:
+AUTO). Leaving the mode switches the compressor off and puts the input back at
+unity.
 
 The detector takes the finished kick (after its own bus compressor and KICK
-GAIN, so a louder kick ducks more), as the largest peak of the last 18 to 27 ms, so
-the gain does not ripple at the kick's pitch. With no kick playing the input is
-not compressed at all. The gain computer runs every 16 samples and the gain is
-ramped in between: about 3 instructions a sample on an emulated Cortex-M7 (not
-measured on the board). `test/ext_in/run.sh` checks it in the firmware's audio
-callback, including that the kick is the same sample for sample whatever
-arrives at the input.
+GAIN, so a louder kick ducks more). It is built so that the hit ducks the
+input and the bass under it does not:
 
-The detector hears a kick only for its first 60 ms (fading out over the next
-20 ms): the input is ducked by the hit and then comes back at RELEASE, however
-long the kick's tail is. Before this a long or distorted kick, which stays
-above the threshold from one hit to the next, held the input down for good
-(measured on the board with DECAY at 127: about 14.5 dB down with no recovery,
-against 8.4 dB down and pumping with a short kick). How deep the duck goes
-still follows the kick's own level.
+- **SC HPF.** The detector hears the kick through a 12 dB/octave high-pass. A
+  kick's punch is its sweep, well above the note it settles on; the sub is the
+  part that would otherwise hold the input down from one hit to the next.
+  AUTO, the default, puts the high-pass 3 times above the kick's note (kept
+  between 90 and 400 Hz), 19 dB down at the settled fundamental. By hand it
+  runs from 40 Hz (the detector hears the whole kick) to 2 kHz (only the
+  click). A kick with very little sweep has little above the high-pass: lower
+  SC HPF or raise DEPTH for it.
+- **Level.** The detector reads the power of the filtered kick over the last
+  18 to 27 ms, so the gain does not ripple at the kick's pitch. Power, not
+  peak: a distorted tail passes the high-pass as one spike per edge, as tall
+  as the hit but with a fraction of its energy. For a kick's first 15 ms the
+  largest peak is read as well, so the duck starts with the hit and not 10 ms
+  after it.
+- **Sustain.** The threshold is never lower than 3 dB above the detector's
+  average level of the last half second. Whatever is steady stops counting:
+  a kick that never dies away (DECAY at its top, a distortion on) cannot hold
+  the input down, and only the hit above it ducks. With a short kick the
+  average is far below DEPTH and changes nothing. After a pause the average
+  takes a second or two to find a long kick again.
+
+Measured in the firmware's audio callback (`test/ext_in/run.sh`, kicks every
+400 ms, KICK GAIN 0 dB):
+
+| Kick | Settings | Deepest | Just before the next kick |
+|---|---|---|---|
+| default | defaults (-24 dBFS, 4:1, AUTO) | -7.5 dB | -0.8 dB |
+| DECAY 127 | defaults | -7.7 dB | -0.8 dB |
+| DECAY 127, Mackie 127 | defaults | -8.5 dB | -0.9 dB |
+| DECAY 127 | DEPTH 127, limit, AUTO | -12.6 dB | -1.7 dB |
+| DECAY 127, Mackie 127 | DEPTH 127, limit, AUTO | -11.3 dB | -1.5 dB |
+| DECAY 127, Mackie 127 | DEPTH 127, limit, SC HPF 40 Hz | -1.1 dB | -0.1 dB |
+
+(With the sustain rule taken out, the last three rows hold the input 19 to
+40 dB down for the whole bar.) With no kick playing the input is not
+compressed at all. The gain computer runs every 16 samples and the gain is
+ramped in between. `test/ext_in/run.sh` also checks that the kick is the same
+sample for sample whatever arrives at the input. None of this has been heard
+on the board yet.
+
+Two things from the bench that this does not change: with the pathway on, the
+input sounded gritty on the board as soon as Mackie, Tube or RAT was on, at
+any amount, while the same settings rendered on the desktop are clean; the
+cause was not found before the pathway was parked. And there is no limiter
+after the mix: kick plus input past full scale clips.
 
 The Seed runs at 400 MHz. Its 480 MHz mode (`make OPT="-O2 -DKICK_480MHZ=true"`)
 gives a fifth more time per audio block, and was tried for that reason, but on

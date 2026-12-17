@@ -4,9 +4,9 @@ here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd -- "$here/../.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/daisy-kick-low-end.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-# The audio input pathway is parked in the firmware (KICK_AUDIO_IN 0).
-# fx_routes.py below checks that pathway's routing, so its renderer is built
-# with the pathway on; output_stage.cpp and distortion.cpp do the same.
+# fx_routes.py below checks the audio input pathway's routing, so its
+# renderer is built with the pathway on whatever the firmware's default is;
+# output_stage.cpp and distortion.cpp do the same.
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined -DKICK_AUDIO_IN=1 \
   -I "$root/daisy-kick/host/stubs" \
   "$root/daisy-kick/host/kick_host.cpp" -o "$work/render"

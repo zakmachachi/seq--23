@@ -22,8 +22,8 @@
 #include <functional>
 #include <algorithm>
 #include "../../include/KickShapeModel.h"
-// The audio input pathway is parked in the firmware (KICK_AUDIO_IN 0); this
-// test covers it, so it builds the firmware with the pathway on.
+// This test covers the audio input pathway, so it builds the firmware with
+// the pathway on whatever the firmware's own default is.
 #define KICK_AUDIO_IN 1
 #define main firmware_main
 #include "../../daisy-kick/midi_oled_monitor.cpp"

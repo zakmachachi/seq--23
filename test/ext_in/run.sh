@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # EXT IN: the Kick Seed's audio input, ducked by the kick (sidechain
 # compressor), in the production audio callback.
-# The pathway is parked in the firmware (KICK_AUDIO_IN 0). parked.cpp checks
-# the firmware as built for the Seed: the inputs never reach the output. The
-# same file built with the pathway on gives the same kick, sample for sample.
-# sidechain.cpp then covers the parked pathway itself (it builds it on).
+# sidechain.cpp covers the pathway in the firmware. parked.cpp covers the
+# build with the pathway parked (-DKICK_AUDIO_IN=0): the inputs never reach
+# the output, and the kick alone is the same sample for sample both ways.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 T="${TMPDIR:-/tmp}/ext_in_test.$$"; mkdir -p "$T"; trap 'rm -rf "$T"' EXIT
 c++ -std=c++17 -O2 -w -I daisy-kick/host/stubs test/ext_in/sidechain.cpp -o "$T/sidechain"
 "$T/sidechain"
-c++ -std=c++17 -O2 -w -I daisy-kick/host/stubs test/ext_in/parked.cpp -o "$T/parked"
+c++ -std=c++17 -O2 -w -DKICK_AUDIO_IN=0 -I daisy-kick/host/stubs test/ext_in/parked.cpp -o "$T/parked"
 c++ -std=c++17 -O2 -w -DKICK_AUDIO_IN=1 -I daisy-kick/host/stubs test/ext_in/parked.cpp -o "$T/parked_on"
 "$T/parked" "$T/kick_parked.f32"
 "$T/parked_on" "$T/kick_on.f32" > /dev/null
