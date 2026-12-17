@@ -11,6 +11,13 @@
 //   3. A 2 s knob sweep over a sustained Mackie kick, BPF MIX full: sent as
 //      CC steps it differs from the same sweep moved continuously by at least
 //      50 dB below the bank's own sound (39 dB with the 5 ms glide).
+//   4. BPF MIX 0: sweeping the knob changes no output sample, and the bank
+//      does no tuning work at all. (It used to re-tune 1000 times a second
+//      while the knob moved, heard or not: bursts of work at an audible
+//      rate, which this board's analogue output picks up as noise.)
+//   5. Heard and moving, a band is re-tuned every block (even work, at the
+//      24 kHz block rate), never several bands' worth in one burst; settled,
+//      it is not re-tuned.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -86,5 +93,39 @@ int main()
     ok = bank > 0 && db >= 50.0;
     printf("%s  a 2 s sweep of the BPF knob sent as CC steps: stepping noise %.1f dB below the bank's own sound\n", ok ? "PASS" : "FAIL", db);
     fail |= !ok;
+    // 4: silent bank
+    {
+        std::vector<float> still, moved;
+        Boot(0); Render(48000); Render(96000, &still);
+        Boot(0); Render(48000);
+        const uint32_t before = macro_bpf_return_bank.coefficient_updates;
+        for(int v = 20; v <= 110; ++v){ CC(CC_BPF_LAYER1_FREQUENCY, v); CC(CC_BPF_LAYER2_FREQUENCY, v); CC(CC_BPF_LAYER3_FREQUENCY, v); Render(960, &moved); }
+        Render(96000 - 91 * 960, &moved);
+        const uint32_t tunes = macro_bpf_return_bank.coefficient_updates - before;
+        size_t differ = 0; for(size_t i = 0; i < still.size(); ++i) differ += still[i] != moved[i];
+        ok = differ == 0 && tunes == 0;
+        printf("%s  BPF MIX 0, knob swept: %zu output samples change, the bank re-tunes %u times\n", ok ? "PASS" : "FAIL", differ, tunes);
+        fail |= !ok;
+    }
+    // 5: even work while a band moves
+    {
+        Boot(127); Render(48000);
+        uint32_t before = macro_bpf_return_bank.coefficient_updates;
+        Render(4800);
+        const uint32_t settled = macro_bpf_return_bank.coefficient_updates - before;
+        CC(CC_BPF_LAYER1_FREQUENCY, 60);
+        uint32_t most = 0, least = 99, total = 0;
+        for(int block = 0; block < 1200; ++block)          // 50 ms, block by block
+        {
+            before = macro_bpf_return_bank.coefficient_updates;
+            Render(2);
+            const uint32_t n = macro_bpf_return_bank.coefficient_updates - before;
+            most = n > most ? n : most; least = n < least ? n : least; total += n;
+        }
+        ok = settled == 0 && most == 1 && least == 1;
+        printf("%s  bank heard: settled it re-tunes %u times in 100 ms; with the knob moved, each of the next 1200 blocks re-tunes %u to %u bands\n",
+               ok ? "PASS" : "FAIL", settled, least, most);
+        fail |= !ok;
+    }
     return fail;
 }

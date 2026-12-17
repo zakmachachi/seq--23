@@ -218,7 +218,15 @@ The BPF frequency knob is a 7-bit CC: 128 positions half a semitone apart.
 While the knob moves, the band's centre glides over about 40 ms so the steps
 run together (at the former 5 ms a sweep was audibly stepped, 39 dB below the
 bank's own sound; now 54 dB). A held BPF pad and the BPF LFO still move the
-centre in 5 ms. `test/daisy_kick_low_end/bpf_glide.cpp` checks both.
+centre in 5 ms.
+
+The bank's tuning work is spread evenly: a moving band is re-tuned a little
+every block, and with BPF MIX at 0 (or no layer on) the bank is not tuned at
+all. It used to re-tune every moving band once a millisecond, heard or not,
+and work done in bursts at an audible rate reaches this board's analogue
+output as noise: turning the knob was noisy even with BPF MIX at 0, although
+no output sample changed. `test/daisy_kick_low_end/bpf_glide.cpp` checks the
+glide, the silent bank and the even work.
 
 KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 

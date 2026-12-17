@@ -4555,6 +4555,15 @@ struct AddedDjHighpass
    pad 13 sweep does not zipper. Layer count 0 or BPF MIX 0 is an exact
    bypass: the bank returns 0 and is not run.
    ============================================================ */
+static inline float FastLog2(float x);
+// tan(x) without sinf/cosf for the angles a band centre can have (below
+// 0.5 rad is 7.6 kHz; error under 5e-6 there).
+static inline float BankTan(float x)
+{
+    if(x > 0.5f) return sinf(x) / cosf(x);
+    const float x2 = x * x;
+    return x * (1.f + x2 * (0.33333333f + x2 * (0.13333333f + x2 * (0.05396825f + x2 * 0.02186949f))));
+}
 // Milliseconds for which a BPF centre still glides at the knob's pace (set
 // by the frequency CCs, cleared by whatever else moves the centre).
 static volatile uint16_t macro_bpf_knob_glide_ms[3] = {0, 0, 0};
@@ -4563,8 +4572,8 @@ static volatile uint16_t macro_bpf_knob_glide_ms[3] = {0, 0, 0};
 #endif
 struct MacroBpfReturnBank
 {
-    // 1 - exp(-1 ms / glide time), at the 1 kHz control rate.
-    static constexpr float BPF_KNOB_GLIDE_A = 1.0f / (KICK_BPF_KNOB_GLIDE_MS + 0.5f);
+    // 1 ms / the knob's glide time (a pad or the LFO: 1 ms / 5 ms).
+    static constexpr float BPF_KNOB_GLIDE_A = 1.0f / KICK_BPF_KNOB_GLIDE_MS;
     struct Band
     {
         float ic1 = 0.f, ic2 = 0.f;
@@ -4572,14 +4581,14 @@ struct MacroBpfReturnBank
         float d1 = 0.f, d2 = 0.f, d3 = 0.f, dk = 0.f;
         float t1 = 0.f, t2 = 0.f, t3 = 0.f, tk = 0.f;
         void Clear(){ ic1 = ic2 = 0.f; }
-        void Target(float hz, float q, bool snap)
+        void Target(float hz, float q, bool snap, unsigned ramp)
         {
             const float half_w = PI * ClampAdded(hz, 20.f, 0.45f * SAMPLE_RATE) / SAMPLE_RATE;
-            const float g = sinf(half_w) / cosf(half_w);
+            const float g = BankTan(half_w);
             tk = 1.f / q;
             t1 = 1.f / (1.f + g * (g + tk)); t2 = g * t1; t3 = g * t2;
             if(snap){ a1 = t1; a2 = t2; a3 = t3; k = tk; d1 = d2 = d3 = dk = 0.f; return; }
-            constexpr float inv = 1.f / 48.f;
+            const float inv = 1.f / float(ramp);
             d1 = (t1 - a1) * inv; d2 = (t2 - a2) * inv; d3 = (t3 - a3) * inv; dk = (tk - k) * inv;
         }
         void Step(bool last)
@@ -4632,18 +4641,18 @@ struct MacroBpfReturnBank
         const float fall = 1.f - SmoothstepAdded(Clamp01Added((hz - 1400.f) / 400.f));
         return Clamp01Added(rise * fall);
     }
-    void Tune(int i, float hz, bool snap)
+    void Tune(int i, float hz, bool snap, unsigned ramp = 1)
     {
-        // Position on a log axis from 115 Hz to 3.2 kHz, ln(3200/115) =
-        // 3.32603 (log1pf is already linked; logf would add 1 KB).
+        // Position on a log axis from 115 Hz to 3.2 kHz: log2(hz / 115) over
+        // log2(3200 / 115) = 4.79844.
         const float normalized =
-            Clamp01Added(log1pf(hz / 115.f - 1.f) / 3.32603f);
+            Clamp01Added(FastLog2(hz * (1.f / 115.f)) * (1.f / 4.79844f));
         const float mids = MidWindow(hz);
         float q = (1.70f + normalized * 2.60f + float(i) * 0.30f) * (1.f - mids * 0.10f);
         if(q > 5.20f) q = 5.20f;
         layer_tilt[i] = 0.40f + normalized * 1.45f;
         layer_mids[i] = 1.f - mids * 0.10f;
-        bands[i].Target(hz, q, snap);
+        bands[i].Target(hz, q, snap, ramp);
         configured_hz[i] = hz;
     }
     // Starts settled on the current targets: no glide or ramp follows.
@@ -4660,32 +4669,50 @@ struct MacroBpfReturnBank
         update_samples = ramp_samples = 0;
         idle = true;
     }
-    // 1 kHz control rate: each centre glides to its target in 5 ms.
+    /* Called once a block. Each centre glides to its target: in 5 ms for a
+     * pad or the LFO, slower while the knob is moving (see BPF_KNOB_GLIDE_A).
+     *
+     * The work is spread evenly: a moving centre is re-tuned a little every
+     * block, and a bank that is adding nothing is not tuned at all. It used
+     * to re-tune all moving bands together once a millisecond, sinf, cosf
+     * and log1pf each, whether or not the bank was heard: a burst of work
+     * 1000 times a second while a centre moved, and work in bursts at an
+     * audible rate reaches this board's analogue output as noise (which is
+     * why the audio blocks are 2 samples long). Turning the BPF knob was
+     * noisy even with BPF MIX at 0. */
     void Update(unsigned samples = 8)
     {
         update_samples += samples;
-        if(update_samples < 48) return;
-        update_samples = 0;
+        if(update_samples >= 48)
+        {
+            update_samples -= 48;
+            for(int i = 0; i < 3; ++i) if(macro_bpf_knob_glide_ms[i]) --macro_bpf_knob_glide_ms[i];
+        }
+        if(idle)
+        {
+            // Silent: follow the targets for free; Process() tunes the
+            // bands once when the bank is next heard.
+            for(int i = 0; i < 3; ++i) current_hz[i] = macro_bpf_target_hz[i];
+            return;
+        }
         if(ramp_samples){ for(Band& band : bands) band.Step(true); ramp_samples = 0; }
         bool changed = false;
         for(int i = 0; i < 3; ++i)
         {
             const float target = macro_bpf_target_hz[i];
-            // A pad or the LFO moves a centre in 5 ms. The knob is 128
-            // steps of half a semitone: at 5 ms each step is heard as a
-            // jump (a grainy sweep), so while the knob is moving, and for a
-            // quarter of a second after, the centre glides slowly enough
-            // for the steps to run together.
-            float glide = .18126925f;
-            if(macro_bpf_knob_glide_ms[i]){ --macro_bpf_knob_glide_ms[i]; glide = BPF_KNOB_GLIDE_A; }
-            current_hz[i] += (target - current_hz[i]) * glide;
-            if(fabsf(target - current_hz[i]) < target * .0001f) current_hz[i] = target;
-            if(fabsf(current_hz[i] - configured_hz[i]) < current_hz[i] * .0001f) continue;
-            Tune(i, current_hz[i], false);
+            if(current_hz[i] == target && configured_hz[i] == target) continue;
+            // 1 - exp(-x) for x = block length / glide time, as x / (1 + x/2).
+            const float x = float(samples) * (1.f / 48.f) *
+                (macro_bpf_knob_glide_ms[i] ? BPF_KNOB_GLIDE_A : .2f);
+            current_hz[i] += (target - current_hz[i]) * (x / (1.f + .5f * x));
+            // Land exactly, but only from very close: a target that creeps
+            // every block (a slow sweep) must not be caught up in one step.
+            if(fabsf(target - current_hz[i]) < target * .000002f) current_hz[i] = target;
+            Tune(i, current_hz[i], false, samples);
             ++coefficient_updates;
             changed = true;
         }
-        if(changed) ramp_samples = 48;
+        if(changed) ramp_samples = samples;
     }
     // Returns what to add to the kick.
     float Process(float feed, float mix)
@@ -4702,7 +4729,15 @@ struct MacroBpfReturnBank
             }
             return 0.f;
         }
-        idle = false;
+        if(idle)
+        {
+            // Heard again: the centres are on their targets (Update), tune
+            // any band that moved while the bank was silent.
+            for(int i = 0; i < 3; ++i)
+                if(configured_hz[i] != current_hz[i]) Tune(i, current_hz[i], true);
+            ramp_samples = 0;
+            idle = false;
+        }
         feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_1);
         feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_2);
         feed = feed_notch.Process(feed);
