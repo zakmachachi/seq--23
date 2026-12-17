@@ -175,7 +175,11 @@ int main(int argc, char** argv)
                 // distorted layer may add to it, never take from it.
                 const double share = Db(1.0 - (1.0 - clean_level) * amount / 127.0);
                 CHECK(sub >= share - 0.5, "note %d %s %d: sub %.1f dB, under the clean kick's share of %.1f dB", note, kModel[model], amount, sub, share);
-                CHECK(sub <= 3.0, "note %d %s %d: sub %.1f dB above the kick with no model", note, kModel[model], amount, sub);
+                // With the oscillator 6 dB down (KICK_OSCILLATOR_LEVEL) the clean
+                // kick is 6 dB quieter while a saturated layer keeps its level,
+                // so a model at full amount now lifts the sub by up to 4.7 dB
+                // (it stayed within 3 dB with the oscillator at full level).
+                CHECK(sub <= (KICK_OSCILLATOR_LEVEL < 1.0f ? 5.5 : 3.0), "note %d %s %d: sub %.1f dB above the kick with no model", note, kModel[model], amount, sub);
                 CHECK(edge >= share - 0.5, "note %d %s %d: the first 5 ms peak %.1f dB, under the clean kick's share of %.1f dB", note, kModel[model], amount, edge, share);
                 CHECK(dip >= share - 1.5, "note %d %s %d: hole in the body, %.1f dB (clean share %.1f dB)", note, kModel[model], amount, dip, share);
             }

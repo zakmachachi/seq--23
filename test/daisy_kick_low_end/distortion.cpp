@@ -266,6 +266,10 @@ int main(int argc, char** argv)
         // Tube's own output.
         {"ext 5.3k", "tube 127", -55, "Tube full drive, return level with the other models (was -71 as a quiet layer; before 4x + ADAA -63)"},
         {"kick46 square", "tube 127", -66, "Tube full drive on a square kick (was -83.5 as a quiet layer)"},
+        // With the oscillator 6 dB down (KICK_OSCILLATOR_LEVEL) the clean
+        // layer, which is this figure's reference, is 6 dB quieter while the
+        // Tube's own products fall less: -86.4 became -77.5.
+        {"kick36 sine", "tube 127", -75, "Tube full drive, against a clean layer that is now 6 dB quieter"},
         // The BPF bank (BPF MIX). Its two soft clips run at 48 kHz, as
         // they did on 12 September: the worst-case CPU has no room for a
         // third 4x island beside the model's. On the sine kick, which is

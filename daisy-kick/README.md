@@ -207,9 +207,18 @@ kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> outputs
 
 There is no output limiter (it turned the whole mix, input included, down
 whenever the mix passed -1 dBFS, and was removed). Past full scale the output
-clips flat, which sounds harsh. The default kick peaks at -3 dBFS at KICK GAIN
-0 dB, so it clips from about +3 dB of KICK GAIN, sooner with the input mixed
-in, and with KICK COMP on its strike reaches full scale at 0 dB already.
+clips flat, which sounds harsh. The kick oscillator enters the chain 6 dB
+down (`KICK_OSCILLATOR_LEVEL` 0.5, to give the distortions more room), so the
+default kick peaks at -9 dBFS at KICK GAIN 0 dB and clips from about +9 dB of
+KICK GAIN. A distortion at full amount lifts the sub by up to 4.7 dB over the
+clean kick, because the saturators keep their level while the clean kick is
+6 dB quieter.
+
+The BPF frequency knob is a 7-bit CC: 128 positions half a semitone apart.
+While the knob moves, the band's centre glides over about 40 ms so the steps
+run together (at the former 5 ms a sweep was audibly stepped, 39 dB below the
+bank's own sound; now 54 dB). A held BPF pad and the BPF LFO still move the
+centre in 5 ms. `test/daisy_kick_low_end/bpf_glide.cpp` checks both.
 
 KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 

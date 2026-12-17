@@ -11,8 +11,8 @@
 //   2. Compressor: static curve 4:1 with a soft knee, a 15 ms attack that lets
 //      the strike through, exact bypass when off or at amount 0, no zipper
 //      when the amount moves or it is switched.
-//   3. Calibration: the default kick at CC53 = 64 peaks near -3 dBFS and
-//      does not clip.
+//   3. Calibration: the default kick at CC53 = 64 peaks near -9 dBFS (the
+//      oscillator is 6 dB down, KICK_OSCILLATOR_LEVEL) and does not clip.
 //   4. Latency: the end of the chain adds no delay whatever the gain, the
 //      compressor none, each character model the same delay at any amount,
 //      and the kick's onset does not move with line gain or compressor.
@@ -252,7 +252,9 @@ static void Calibration()
                line, Db(OutputGainFromCC((uint8_t)line)), l.peak, Db(l.peak), l.rms, Db(l.rms), l.clipped);
         if(line == 64)
         {
-            CHECK(l.peak > .66 && l.peak < .74, "default kick peak %.4f, expected ~0.70 (-3 dBFS)", l.peak);
+            // -3 dBFS with the oscillator at full level; it is KICK_OSCILLATOR_LEVEL below that.
+            const double expected = .70 * KICK_OSCILLATOR_LEVEL;
+            CHECK(l.peak > .94 * expected && l.peak < 1.06 * expected, "default kick peak %.4f, expected ~%.2f", l.peak, expected);
             CHECK(l.clipped == 0, "default kick clips (%u samples)", l.clipped);
         }
         CHECK(l.peak <= 1.0, "CC53 %d peak %.4f", line, l.peak);
@@ -370,7 +372,8 @@ static void Retrigger()
         printf("retrigger: WAVE %3d, 16ths at %.0f BPM, line 0 dB: peak %.3f vs fresh %.3f (x%.2f), %u samples clipped, body 40-80 ms %+.2f dB vs fresh\n",
                wave, bpm, retrigger_peak, fresh_peak, retrigger_peak / fresh_peak,
                output_clip.clipped_samples - clipped_before, Db(retrigger_body / fresh_body));
-        CHECK(fresh_peak > .66 && fresh_peak < .76, "WAVE %d %.0f BPM: reference hit peak %.3f, expected ~0.71", wave, bpm, fresh_peak);
+        CHECK(fresh_peak > .66 * KICK_OSCILLATOR_LEVEL && fresh_peak < .76 * KICK_OSCILLATOR_LEVEL,
+              "WAVE %d %.0f BPM: reference hit peak %.3f, expected ~%.2f", wave, bpm, fresh_peak, .71 * KICK_OSCILLATOR_LEVEL);
         CHECK(output_clip.clipped_samples == clipped_before, "WAVE %d %.0f BPM: retriggers clip %u samples", wave, bpm, output_clip.clipped_samples - clipped_before);
         CHECK(retrigger_peak <= 1.12 * fresh_peak, "WAVE %d %.0f BPM: retriggered peak %.2f x fresh", wave, bpm, retrigger_peak / fresh_peak);
         CHECK(fabs(Db(retrigger_body / fresh_body)) < .05, "WAVE %d %.0f BPM: retriggered body %+.2f dB vs fresh", wave, bpm, Db(retrigger_body / fresh_body));

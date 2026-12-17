@@ -32,6 +32,9 @@ tail -1 "$work/layering.txt"
   -I "$root/daisy-kick/host/stubs" "$here/return_bank.cpp" -o "$work/return_bank"
 "$work/return_bank" > "$work/return_bank.txt" || { cat "$work/return_bank.txt"; exit 1; }
 tail -1 "$work/return_bank.txt"
+"${CXX:-c++}" -std=c++17 -O2 -w \
+  -I "$root/daisy-kick/host/stubs" "$here/bpf_glide.cpp" -o "$work/bpf_glide"
+"$work/bpf_glide"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/reliability.cpp" -o "$work/reliability"
 "$work/reliability"

@@ -248,6 +248,15 @@ static constexpr float PI =
 #ifndef KICK_AUDIO_IN
 #define KICK_AUDIO_IN 0
 #endif
+/* Level of the kick oscillator (main and overlay voice) as it enters the
+ * chain. 0.5 = 6 dB down, asked for at the bench to give the distortions
+ * more room: a clean kick leaves 6 dB quieter than it did (it peaked at
+ * -3 dBFS at KICK GAIN 0 dB, now -9 dBFS); a heavily distorted one, which
+ * the saturators level out, changes less. The level tests in test/ were
+ * calibrated at 1.0 and build with that. */
+#ifndef KICK_OSCILLATOR_LEVEL
+#define KICK_OSCILLATOR_LEVEL 0.5f
+#endif
 static constexpr float EXTERNAL_INPUT_1_GAIN = 1.00f;
 static InputGate external_input_gate;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
@@ -4546,8 +4555,16 @@ struct AddedDjHighpass
    pad 13 sweep does not zipper. Layer count 0 or BPF MIX 0 is an exact
    bypass: the bank returns 0 and is not run.
    ============================================================ */
+// Milliseconds for which a BPF centre still glides at the knob's pace (set
+// by the frequency CCs, cleared by whatever else moves the centre).
+static volatile uint16_t macro_bpf_knob_glide_ms[3] = {0, 0, 0};
+#ifndef KICK_BPF_KNOB_GLIDE_MS
+#define KICK_BPF_KNOB_GLIDE_MS 40.0f
+#endif
 struct MacroBpfReturnBank
 {
+    // 1 - exp(-1 ms / glide time), at the 1 kHz control rate.
+    static constexpr float BPF_KNOB_GLIDE_A = 1.0f / (KICK_BPF_KNOB_GLIDE_MS + 0.5f);
     struct Band
     {
         float ic1 = 0.f, ic2 = 0.f;
@@ -4654,7 +4671,14 @@ struct MacroBpfReturnBank
         for(int i = 0; i < 3; ++i)
         {
             const float target = macro_bpf_target_hz[i];
-            current_hz[i] += (target - current_hz[i]) * .18126925f;
+            // A pad or the LFO moves a centre in 5 ms. The knob is 128
+            // steps of half a semitone: at 5 ms each step is heard as a
+            // jump (a grainy sweep), so while the knob is moving, and for a
+            // quarter of a second after, the centre glides slowly enough
+            // for the steps to run together.
+            float glide = .18126925f;
+            if(macro_bpf_knob_glide_ms[i]){ --macro_bpf_knob_glide_ms[i]; glide = BPF_KNOB_GLIDE_A; }
+            current_hz[i] += (target - current_hz[i]) * glide;
             if(fabsf(target - current_hz[i]) < target * .0001f) current_hz[i] = target;
             if(fabsf(current_hz[i] - configured_hz[i]) < current_hz[i] * .0001f) continue;
             Tune(i, current_hz[i], false);
@@ -7686,16 +7710,19 @@ static bool HandleSixMacroCC(
         case CC_BPF_LAYER1_FREQUENCY:
             macro_bpf_target_hz[0] =
                 MacroBpfFrequencyHz(v);
+            macro_bpf_knob_glide_ms[0] = 250;
             return true;
 
         case CC_BPF_LAYER2_FREQUENCY:
             macro_bpf_target_hz[1] =
                 MacroBpfFrequencyHz(v);
+            macro_bpf_knob_glide_ms[1] = 250;
             return true;
 
         case CC_BPF_LAYER3_FREQUENCY:
             macro_bpf_target_hz[2] =
                 MacroBpfFrequencyHz(v);
+            macro_bpf_knob_glide_ms[2] = 250;
             return true;
 
         case CC_BPF_LAYER_COUNT:
@@ -7958,6 +7985,7 @@ static bool HandleSixMacroCC(
                 ? 0 : static_cast<uint8_t>(macro_bpf_layer_count - 1);
             if(index > 2) index = 2;
             macro_bpf_target_hz[index] = MacroBpfFrequencyHz(v);
+            macro_bpf_knob_glide_ms[index] = 250;
             return true;
         }
 
@@ -8520,6 +8548,10 @@ static void AudioCallback(
             macro_bpf_target_hz[band] = raw_kick_bpf_saved_hz[band];
         raw_kick_bpf_override = false;
     }
+    // A held pad or the LFO owns the centres: they move at its pace (5 ms),
+    // and so does the return to the knob's values when it lets go.
+    if(raw_bpf_engaged || raw_kick_bpf_override)
+        for(int band = 0; band < 3; ++band) macro_bpf_knob_glide_ms[band] = 0;
     if(bpf_lfo_on)
     {
         macro_bpf_layer_count = 1;
@@ -8701,6 +8733,11 @@ static void AudioCallback(
             overlaySample*=SmoothstepAdded(float(kick_overlay_attack_age)/96.f);
             ++kick_overlay_attack_age;
         }
+        // The oscillator's level into everything after it (see
+        // KICK_OSCILLATOR_LEVEL): 6 dB down leaves the distortions, the BPF
+        // bank's clips and the bus compressor that much more room.
+        voice.punch *= KICK_OSCILLATOR_LEVEL;
+        overlaySample *= KICK_OSCILLATOR_LEVEL;
         float raw = voice.punch +
                     (external_pumped - voice.punch) * external_kick_mode_mix;
         if(!std::isfinite(raw)) raw = 0.0f;
