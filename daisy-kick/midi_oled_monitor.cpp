@@ -97,6 +97,14 @@ static uint32_t bench_pos, bench_n;
 // models by itself (in the main loop); the first MIDI channel message ends that.
 static bool bench_midi_seen = false;
 static uint8_t bench_state = 255;
+// Half a second of both inputs and the output, as samples, from each of the
+// eight states (taken 5 s into the state). Writing "CAP!" to the serial port
+// sends them: "CAPBEGIN <bytes>", the floats [state][in1,in2,out][n], "CAPEND".
+static constexpr uint32_t BENCH_CAP_N = 24000;
+static float DSY_SDRAM_BSS bench_cap[8][3][BENCH_CAP_N];
+static volatile uint32_t bench_cap_n = BENCH_CAP_N;
+static volatile uint8_t bench_cap_state = 0, bench_cap_done = 0;
+static volatile bool bench_cap_request = false;
 static uint32_t prof_last_start, prof_gap_max, prof_gap_late;
 // A block has one block period from its interrupt to hand its samples back.
 // prof_finish_*: how late it started (gap beyond one period) plus how long it
@@ -114,6 +122,13 @@ static void BenchUsbReceive(uint8_t* data, uint32_t* length)
     {
         matched = data[i] == uint8_t(key[matched]) ? uint8_t(matched + 1u) : uint8_t(data[i] == uint8_t(key[0]));
         if(matched == 4u){ bench_dfu_request = true; matched = 0; }
+    }
+    static uint8_t cap_matched = 0;
+    static const char cap_key[] = "CAP!";
+    for(uint32_t i = 0; i < *length; ++i)
+    {
+        cap_matched = data[i] == uint8_t(cap_key[cap_matched]) ? uint8_t(cap_matched + 1u) : uint8_t(data[i] == uint8_t(cap_key[0]));
+        if(cap_matched == 4u){ bench_cap_request = true; cap_matched = 0; }
     }
 }
 #define PROF_START() do { prof_mark = DWT->CYCCNT; \
@@ -8878,6 +8893,16 @@ static void AudioCallback(
             bench_accum.res_sq += double(residue) * residue;
             bench_accum.out_sq += double(output_sample) * output_sample;
             bench_accum.out_diff_sq += double(dout) * dout;
+            const uint32_t cap_n = bench_cap_n;
+            if(cap_n < BENCH_CAP_N)
+            {
+                const uint8_t cs = bench_cap_state & 7u;
+                bench_cap[cs][0][cap_n] = in[EXTERNAL_INPUT_CHANNEL_1][i];
+                bench_cap[cs][1][cap_n] = in[EXTERNAL_INPUT_CHANNEL_2][i];
+                bench_cap[cs][2][cap_n] = output_sample;
+                bench_cap_n = cap_n + 1u;
+                if(cap_n + 1u == BENCH_CAP_N) bench_cap_done = uint8_t(bench_cap_done | (1u << cs));
+            }
         }
 #endif
         out[KICK_OUTPUT_CHANNEL][i] = output_sample;
@@ -9698,16 +9723,51 @@ int main(void)
             System::Delay(20);
             System::ResetToBootloader();
         }
+        if(bench_cap_request)
+        {
+            bench_cap_request = false;
+            auto send = [](const uint8_t* data, size_t size)
+            {
+                while(size)
+                {
+                    const size_t part = size > 1024u ? 1024u : size;
+                    const uint32_t started = System::GetNow();
+                    while(hw.usb_handle.TransmitInternal(const_cast<uint8_t*>(data), part) != UsbHandle::Result::OK
+                          && System::GetNow() - started < 500u) {}
+                    data += part; size -= part;
+                }
+            };
+            static char head[40];
+            char* h = head;
+            auto put = [&h](const char* t){ while(*t) *h++ = *t++; };
+            auto dec = [&h](uint32_t v){ char d[10]; int n = 0;
+                do { d[n++] = char('0' + v % 10u); v /= 10u; } while(v);
+                while(n) *h++ = d[--n]; };
+            put("\r\nCAPBEGIN "); dec(sizeof(bench_cap)); put(" "); dec(bench_cap_done); put("\r\n");
+            send(reinterpret_cast<const uint8_t*>(head), size_t(h - head));
+            send(reinterpret_cast<const uint8_t*>(bench_cap), sizeof(bench_cap));
+            send(reinterpret_cast<const uint8_t*>("CAPEND\r\n"), 8);
+        }
         // No sequencer: 8 s each of off, Mackie 1, off, Tube 1, off, RAT 1,
         // off, Mackie 127, round and round.
         if(!bench_midi_seen)
         {
             static uint32_t bench_next_ms = 4000u;
+            static bool bench_cap_armed = true;
             const uint32_t bench_now = System::GetNow();
+            // 5 s into a state, once per state
+            if(!bench_cap_armed && bench_state < 8u && int32_t(bench_now - (bench_next_ms - 3000u)) >= 0
+               && !(bench_cap_done & (1u << bench_state)) && bench_cap_n >= BENCH_CAP_N)
+            {
+                bench_cap_armed = true;
+                bench_cap_state = bench_state;
+                bench_cap_n = 0;
+            }
             if(int32_t(bench_now - bench_next_ms) >= 0)
             {
                 bench_next_ms = bench_now + 8000u;
                 bench_state = uint8_t((bench_state + 1u) & 7u);
+                bench_cap_armed = false;
                 auto cc = [](uint8_t k, uint8_t v){ ProcessMidiByte(uint8_t(0xb0 | MIDI_CHANNEL_KICK));
                                                    ProcessMidiByte(k); ProcessMidiByte(v); };
                 cc(CC_MACKIE_AMOUNT, 0); cc(CC_TUBE_AMOUNT, 0); cc(CC_RAT_AMOUNT, 0);

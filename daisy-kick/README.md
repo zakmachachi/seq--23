@@ -235,7 +235,10 @@ from one sample to the next, and the output minus the input it should be). It
 leaves the unused SPI and USB host drivers out to fit. With no sequencer
 attached it steps through the distortion models by itself, 8 s each: off,
 Mackie 1, off, Tube 1, off, RAT 1, off, Mackie 127; the first MIDI channel
-message stops that. Writing `DFU!` to its serial port restarts it in the ROM
+message stops that. Five seconds into each of those states it keeps half a
+second of both inputs and the output as samples; writing `CAP!` to its serial
+port sends them (`CAPBEGIN <bytes> <states>`, the floats as
+[state][in1, in2, out][24000], `CAPEND`). Writing `DFU!` restarts it in the ROM
 bootloader.
 
 ## MIDI and scheduling reliability
