@@ -211,6 +211,17 @@ Everything is off at boot, and then the input passes bit for bit. On SEQ-23,
 channel 7 becomes the effect's page: MENU 4, K1 press takes it from NONE to
 EXT RADS (it then sends no MIDI), MENU 1 is RADS, MENU 2 is PUMP.
 
+GESTALT only ever works on the audio input, never on the kick. What it makes
+is muted by the input gate too (with a table on, RADS turns even digital
+silence into a full-scale thump each time TABLE moves), so with nothing at the
+sockets the kick leaves the Seed bit for bit the same whatever GESTALT is set
+to (`test/gestalt/kick_untouched.cpp`). The input, destroyed or not, joins the
+kick at the bus compressor's input: with the compressor on both are compressed
+together, with it off the input passes at unity, and both leave by the same
+outputs through KICK GAIN and the limiter. If the Seed runs out of time,
+GESTALT is dropped for 2 s (the input passes clean) before the kick's
+character is.
+
 The 512 wave tables are 131,072 bytes, the size of the Seed's whole internal
 flash, so they live in its QSPI flash chip (offset 0x700000, 16-byte header
 and checksum; `effects/GestaltTables.h`). **Each Kick Seed needs them written
@@ -226,7 +237,7 @@ flash the kick firmware as usual. DFU updates of the kick firmware never touch
 the QSPI chip, so this is not repeated. Without the tables TABLE does nothing
 and PUMP still works.
 
-Cost: 6.8 KB of flash (the image is 128,460 of 131,072 bytes), under 2 KB of
+Cost: 6.8 KB of flash (the image is 128,564 of 131,072 bytes), under 2 KB of
 RAM, and on an emulated Cortex-M7 about 160 cycles a sample on average and
 320 in the worst 2-sample block, of 8,333: the kick's worst case goes from 69 %
 to 73 % of the budget. Not measured on the board.

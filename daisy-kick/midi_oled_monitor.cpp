@@ -37,8 +37,14 @@ static volatile uint32_t audio_max_cycles = 0, audio_overruns = 0;
 static bool character_shed_active = false;
 static uint32_t character_shed_until_ms = 0;
 static volatile uint32_t character_sheds = 0;
+// GESTALT on the audio input is dropped before the kick's character is: the
+// input then passes clean for a moment and the kick keeps its sound.
+static bool gestalt_shed_active = false;
+static uint32_t gestalt_shed_until_ms = 0;
+static volatile uint32_t gestalt_sheds = 0;
 
-// USB serial diagnostics (Seed micro-USB, 1 line per second). Measures what
+// USB serial diagnostics (Seed micro-USB, 1 line per second; set this true
+// and build with OPT=-Os, at -O2 it does not fit in flash). Measures what
 // the codec input and output actually carry on hardware, which the desktop
 // harness cannot. Accumulated in the audio callback, printed by main().
 static constexpr bool KICK_USB_DIAGNOSTICS = false;
@@ -4695,7 +4701,8 @@ static RatKneeAdaa rat_knee;
                            amount = threshold, CC69 enable). Its gain is a
                            smoothed control signal, so the VCA multiply is
                            not a waveshaper and needs no oversampling.
-     x OUTPUT_KICK_TRIM, + EXT IN passthrough, x line gain (CC53)
+     x OUTPUT_KICK_TRIM, x line gain (CC53). EXT IN (after GESTALT) is added
+                           to the kick at the compressor's input.
      OutputLimiterCeiling  look-ahead peak limiter at 48 kHz, a soft ceiling
                            behind it as a guard, then a final clamp at 1.0
                            that the tests show is never reached.
@@ -8363,6 +8370,7 @@ static void AudioCallback(
 
     const uint32_t block_now_ms = System::GetNow();
     character_shed_active = int32_t(character_shed_until_ms - block_now_ms) > 0;
+    gestalt_shed_active = int32_t(gestalt_shed_until_ms - block_now_ms) > 0;
 
     const bool quarter_edge = perf_quarter_pending;
     held_fx_engine.BeginBlock(held_fx_control, block_now_ms, midi_running,
@@ -8526,7 +8534,17 @@ static void AudioCallback(
         if(!std::isfinite(external)) external = 0.0f;
         /* An unplugged input is not silent; keep its noise out of the mix. */
         external = external_input_gate.Process(external);
-        external = gestalt_engine.Process(external);
+        // GESTALT belongs to the jack alone. With a table on, RADS turns even
+        // digital silence into a full-scale thump whenever TABLE moves, so
+        // what it makes is muted by the same gate: nothing at the jack is
+        // exact silence here whatever GESTALT is set to, and the kick is
+        // untouched.
+        if(!gestalt_shed_active)
+        {
+            external = gestalt_engine.Process(external);
+            if(gestalt_engine.Active())
+                external *= external_input_gate.gain;
+        }
         const float external_pumped = added_performance_fx.pump.Process(
             external, perf_quarter_note_ms);
         KickVoiceOut voice, previous_voice;
@@ -8704,15 +8722,18 @@ static void AudioCallback(
         }
         output_sample += overlay_high;
         PROF_END(PROF_FX);
-        // Output stage (see KICK OUTPUT STAGE): bus compressor, fixed trim,
-        // EXT IN, line gain, then the limiter/ceiling. EXT IN remains a
-        // live passthrough when EXT KICK is off; its pump is the same clocked
-        // sidechain, but no kick-only FX or the compressor touches it.
+        // Output stage (see KICK OUTPUT STAGE): EXT IN joins the kick, then
+        // bus compressor, fixed trim, line gain and the limiter/ceiling. EXT
+        // IN (with GESTALT and its clocked pump) is a live passthrough when
+        // EXT KICK is off: no kick-only FX touches it, and it meets the kick
+        // at the compressor's input, so the compressor works on both
+        // together. It is scaled so that it leaves at unity after the trim.
+        output_sample += external_pumped * (1.0f - external_kick_mode_mix) *
+                         (1.0f / OUTPUT_KICK_TRIM);
         output_sample = kick_bus_compressor.Process(output_sample,
             kick_comp_amount, kick_comp_enabled);
         PROF_END(PROF_COMP);
         output_sample *= OUTPUT_KICK_TRIM;
-        output_sample += external_pumped * (1.0f - external_kick_mode_mix);
         output_sample *= param_line_gain;
         output_sample = output_limiter.Process(output_sample);
         PROF_END(PROF_LIMIT);
@@ -8733,8 +8754,8 @@ static void AudioCallback(
                 diag_accum.sum_sq[c] += double(x) * x;
                 if(fabsf(x) > diag_accum.peak[c]) diag_accum.peak[c] = fabsf(x);
             }
-            if(fabsf(raw) > diag_accum.out_peak)
-                diag_accum.out_peak = fabsf(raw);
+            if(fabsf(output_sample) > diag_accum.out_peak)
+                diag_accum.out_peak = fabsf(output_sample);
         }
 #endif
     }
@@ -8769,8 +8790,16 @@ static void AudioCallback(
         if(++near_deadline_blocks >= 8u)
         {
             near_deadline_blocks = 0;
-            character_shed_until_ms = block_now_ms + 2000u;
-            ++character_sheds;
+            if(gestalt_engine.Active() && !gestalt_shed_active)
+            {
+                gestalt_shed_until_ms = block_now_ms + 2000u;
+                ++gestalt_sheds;
+            }
+            else
+            {
+                character_shed_until_ms = block_now_ms + 2000u;
+                ++character_sheds;
+            }
         }
     }
     else if(near_deadline_blocks)
@@ -9430,7 +9459,7 @@ int main(void)
     if(KICK_CPU_PROFILE)
         hw.usb_handle.Init(UsbHandle::FS_INTERNAL);
     if(KICK_USB_DIAGNOSTICS)
-        hw.StartLog(false); // never waits for a host: plays without USB
+        hw.usb_handle.Init(UsbHandle::FS_INTERNAL); // plays without USB too
 #endif
     hw.StartAudio(
         AudioCallback
@@ -9506,15 +9535,35 @@ int main(void)
                 dc[c] = micro(mean);
                 ac[c] = micro(var > 0.0 ? sqrt(var) : 0.0);
             }
+            // Formatted by hand and sent straight to the CDC port: the
+            // logger's printf does not fit in flash next to the USB stack.
+            static char text[320];
+            char* w = text;
+            auto str = [&w](const char* t){ while(*t) *w++ = *t++; };
+            auto num = [&w](int v){ if(v < 0){ *w++ = '-'; v = -v; } char dg[12]; int k = 0;
+                do { dg[k++] = char('0' + v % 10); v /= 10; } while(v);
+                while(k) *w++ = dg[--k]; };
             uint32_t budget = SystemCoreClock / 48000u * AUDIO_BLOCK_SIZE;
-            hw.PrintLine("diag t=%ds blk2 in1 dc=%d rms=%d pk=%d | in2 dc=%d rms=%d pk=%d"
-                         " | out_pk=%d | cpu_max=%d/1000 overruns=%d"
-                         " uart_err=%d sheds=%d",
-                         int(System::GetNow() / 1000u),
-                         dc[0], ac[0], micro(d.peak[0]), dc[1], ac[1], micro(d.peak[1]),
-                         micro(d.out_peak),
-                         int(d.max_cycles * 1000ull / budget), int(audio_overruns),
-                         int(midi_uart_errors), int(character_sheds));
+            str("diag t="); num(int(System::GetNow() / 1000u));
+            str(" | in1 rms="); num(ac[0]); str(" pk="); num(micro(d.peak[0])); str(" dc="); num(dc[0]);
+            str(" | in2 rms="); num(ac[1]); str(" pk="); num(micro(d.peak[1])); str(" dc="); num(dc[1]);
+            str(" | gate "); str(external_input_gate.open ? "OPEN" : "shut");
+            str(" level="); num(micro(external_input_gate.level));
+            str(" | out_pk="); num(micro(d.out_peak));
+            str(" | line="); num(micro(param_line_gain));
+            str(" comp="); num(kick_comp_enabled ? int(kick_comp_amount * 127.f) : -1);
+            str(" extkick="); num(external_kick_mode_target ? 1 : 0);
+            str(" | gestalt tables="); num(gestalt_engine.HasTables() ? 1 : 0);
+            str(" table="); num(gestalt_engine.table); str(" drive="); num(gestalt_engine.drive);
+            str(" mix="); num(gestalt_engine.mix); str(" comp="); num(gestalt_engine.comp);
+            str(" out="); num(gestalt_engine.out);
+            str(" | cpu_max="); num(int(d.max_cycles * 1000ull / budget));
+            str("/1000 overruns="); num(int(audio_overruns));
+            str(" sheds="); num(int(character_sheds));
+            str(" gestalt_sheds="); num(int(gestalt_sheds));
+            str(" uart_err="); num(int(midi_uart_errors));
+            str("\r\n");
+            hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));
         }
 #endif
 

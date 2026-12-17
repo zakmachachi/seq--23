@@ -90,6 +90,9 @@ class Engine
         return y;
     }
 
+    /* True while RADS or PUMP is working on the samples (this block). */
+    bool Active() const { return chain_; }
+
     /* For the test: the original's state, to compare against. */
     int Frame() const { return frame_; }
 
