@@ -105,6 +105,18 @@ static float DSY_SDRAM_BSS bench_cap[8][3][BENCH_CAP_N];
 static volatile uint32_t bench_cap_n = BENCH_CAP_N;
 static volatile uint8_t bench_cap_state = 0, bench_cap_done = 0;
 static volatile bool bench_cap_request = false;
+static uint32_t bench_last_elapsed;
+// Where the output converter's DMA is reading while a block is computed.
+// The driver copies a block to the converter's buffer only after the callback
+// returns; tx_taken[n] counts blocks of which the DMA had by then already
+// taken n words (stale samples went to the converter). tx_lead[n] counts
+// where the DMA stood, in words past the block being written, at the start.
+static uint32_t bench_tx_lead[8], bench_tx_taken[5], bench_half_start, bench_words;
+static volatile uint32_t bench_tx_lead_seen[8], bench_tx_taken_seen[5];
+static inline DMA_Stream_TypeDef* BenchTxStream()
+{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream0 : DMA1_Stream1; }
+static inline DMA_Stream_TypeDef* BenchRxStream()
+{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream1 : DMA1_Stream0; }
 static uint32_t prof_last_start, prof_gap_max, prof_gap_late;
 // A block has one block period from its interrupt to hand its samples back.
 // prof_finish_*: how late it started (gap beyond one period) plus how long it
@@ -8486,6 +8498,15 @@ static void AudioCallback(
     uint32_t cycle_start=DWT->CYCCNT;
 #endif
     PROF_START();
+#if KICK_CPU_PROFILE && defined(__arm__)
+    {
+        bench_words = uint32_t(size) * 4u;
+        const uint32_t rx_pos = (bench_words - BenchRxStream()->NDTR) % bench_words;
+        bench_half_start = rx_pos >= bench_words / 2u ? 0u : bench_words / 2u;
+        const uint32_t tx_pos = (bench_words - BenchTxStream()->NDTR) % bench_words;
+        ++bench_tx_lead[((tx_pos + bench_words - bench_half_start) % bench_words) & 7u];
+    }
+#endif
     ServiceEuroOutputs(static_cast<uint32_t>(size));
 
     /* Raw 909 path: source -> optional three-band BPF / character model ->
@@ -8898,7 +8919,9 @@ static void AudioCallback(
             {
                 const uint8_t cs = bench_cap_state & 7u;
                 bench_cap[cs][0][cap_n] = in[EXTERNAL_INPUT_CHANNEL_1][i];
-                bench_cap[cs][1][cap_n] = in[EXTERNAL_INPUT_CHANNEL_2][i];
+                // nothing is plugged into input 2 on the bench: this lane
+                // holds how many cycles the block before this one took
+                bench_cap[cs][1][cap_n] = float(bench_last_elapsed);
                 bench_cap[cs][2][cap_n] = output_sample;
                 bench_cap_n = cap_n + 1u;
                 if(cap_n + 1u == BENCH_CAP_N) bench_cap_done = uint8_t(bench_cap_done | (1u << cs));
@@ -8938,6 +8961,7 @@ static void AudioCallback(
         ProfBucket& b = prof_accum.bucket[character_shed_active ? 1 : 0];
         for(int s = 0; s < PROF_SECTIONS; ++s){ b.sum[s] += prof_block[s]; prof_block[s] = 0; }
         b.total += raw_elapsed; ++b.blocks;
+        bench_last_elapsed = raw_elapsed;
         if(raw_elapsed > b.max_block) b.max_block = raw_elapsed;
         {
             const uint32_t period = uint32_t(SystemCoreClock / 48000u * size);
@@ -8945,9 +8969,16 @@ static void AudioCallback(
             if(finish > prof_finish_max) prof_finish_max = finish;
             if(finish > period) ++prof_finish_over;
         }
+        {
+            const uint32_t tx_pos = (bench_words - BenchTxStream()->NDTR) % bench_words;
+            const uint32_t into = (tx_pos + bench_words - bench_half_start) % bench_words;
+            ++bench_tx_taken[into < bench_words / 2u ? (into > 4u ? 4u : into) : 0u];
+        }
         prof_accum.samples += size;
         if(prof_accum.samples >= 48000u && !prof_snapshot_ready)
         {
+            for(int k = 0; k < 8; ++k){ bench_tx_lead_seen[k] = bench_tx_lead[k]; bench_tx_lead[k] = 0; }
+            for(int k = 0; k < 5; ++k){ bench_tx_taken_seen[k] = bench_tx_taken[k]; bench_tx_taken[k] = 0; }
             prof_snapshot = prof_accum;
             prof_accum = ProfStats{};
             bench_snapshot = bench_accum;
@@ -9660,7 +9691,7 @@ int main(void)
             // Formatted by hand and sent straight to the CDC port: the
             // logger's printf does not fit in flash next to the USB stack.
             static ProfStats p;
-            static char text[640];
+            static char text[1024];
             p = prof_snapshot;
             prof_snapshot_ready = false;
             char* w = text;
@@ -9713,7 +9744,9 @@ int main(void)
                 str(" out_rms="); num(rms(b.out_sq));
                 str(" out_hf="); num(ratio(b.out_diff_sq, b.out_sq));
                 str(" res_rms="); num(rms(b.res_sq));
-                str("\r\n");
+                str("\r\ndma tx_lead=");
+                for(int k = 0; k < 8; ++k){ num(bench_tx_lead_seen[k]); str(k < 7 ? "," : " tx_taken="); }
+                for(int k = 0; k < 5; ++k){ num(bench_tx_taken_seen[k]); str(k < 4 ? "," : "\r\n"); }
             }
             hw.usb_handle.TransmitInternal(reinterpret_cast<uint8_t*>(text), size_t(w - text));
         }
@@ -9775,6 +9808,9 @@ int main(void)
                 if(bench_state == 3){ cc(CC_CHARACTER_MODEL, 127); cc(CC_TUBE_AMOUNT, 1); }
                 if(bench_state == 5){ cc(CC_CHARACTER_MODEL, 64); cc(CC_RAT_AMOUNT, 1); }
                 if(bench_state == 7){ cc(CC_CHARACTER_MODEL, 0); cc(CC_MACKIE_AMOUNT, 127); }
+                // states 4 and 6: the EXT IN compressor on, without and with Mackie 1
+                cc(extin::ENABLE, (bench_state == 4 || bench_state == 6) ? 127 : 0);
+                if(bench_state == 6){ cc(CC_CHARACTER_MODEL, 0); cc(CC_MACKIE_AMOUNT, 1); }
             }
         }
 #endif
