@@ -137,7 +137,7 @@ resets with each gesture and never calls system RNG.
 
 ## MIDI reference
 
-Shared definitions: [HeldFxProtocol.h](include/HeldFxProtocol.h).
+Shared definitions: [HeldFxProtocol.h](../include/HeldFxProtocol.h).
 All CCs use **channel 15**; the existing receiver and its USART3 IRQ are unchanged.
 
 | CC | Meaning | Values / default |
@@ -159,13 +159,13 @@ Repeated CC80 restarts/requeues a gesture; use CC85 to sustain it instead.
 
 ## Implementation / practical limits
 
-- [HeldFxButtons.h](include/HeldFxButtons.h): priority, release ownership,
+- [HeldFxButtons.h](../include/HeldFxButtons.h): priority, release ownership,
   transport/channel cancellation and nonblocking MIDI retries.
-- [HeldFxEngine.h](daisy-kick/effects/HeldFxEngine.h): quantized requests,
+- [HeldFxEngine.h](../daisy-kick/effects/HeldFxEngine.h): quantized requests,
   smoothing, fades, input analysis, safety and lease handling.
-- [Blocks.h](daisy-kick/effects/Blocks.h),
-  [IndustrialFx.h](daisy-kick/effects/IndustrialFx.h),
-  [HazardFx.h](daisy-kick/effects/HazardFx.h): bounded history, filters,
+- [Blocks.h](../daisy-kick/effects/Blocks.h),
+  [IndustrialFx.h](../daisy-kick/effects/IndustrialFx.h),
+  [HazardFx.h](../daisy-kick/effects/HazardFx.h): bounded history, filters,
   deterministic noise and the eight algorithms.
 - Existing `SimpleSequencer`, `KickPerformance`, `KickMixer` and
   `midi_oled_monitor.cpp` provide the button/display/MIDI/audio integration.

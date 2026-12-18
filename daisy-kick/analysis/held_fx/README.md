@@ -1,6 +1,6 @@
 # Held FX build and validation
 
-See [controls, macros, files and tuning notes](../../../HELD_FX.md).
+See [controls, macros, files and tuning notes](../../../docs/HELD_FX.md).
 Both firmware images are built; this revision has **not been uploaded**.
 
 [Validation manifest and image hashes](validation.json) records the current build.

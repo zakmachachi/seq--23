@@ -23,7 +23,7 @@ also duck the Acid/Hoover Seed's separate output after its effects. The two
 Seed outputs can therefore stay separate at the mixer. This route is ignored
 by the kick synthesizer itself.
 The tested pitch/time ranges and comparison plot are in
-[analysis/raw_909/README.md](daisy-kick/analysis/raw_909/README.md); tables
+[analysis/raw_909/README.md](../daisy-kick/analysis/raw_909/README.md); tables
 below retain the earlier controller/FX architecture where it is not part of
 this current path.
 
@@ -34,7 +34,7 @@ pump, so its filtered tail can ring through the dip.
 Select KICK in Trigger Machines. Menu 1 is the kick generator page; Menu 2
 contains the sound controls; Menu 3 is Euclid again. Enabling Euclid on a kick
 replaces the generated trigger rhythm only. It does not rewrite key, pitch,
-scale, or timbre settings. FUNCTION + MENU3 still opens Pages. Kick Seed CCs
+scale, or timbre settings. Pages are on the PAGE button (FUNCTION + PAGE sets the page count). Kick Seed CCs
 use MIDI channel 15 (`0xBE`); Acid delay-rate CC108 is sent on each active
 Acid part's configured MIDI channel.
 
@@ -208,4 +208,4 @@ It compiles the actual controller implementation with hardware/drawing stubs and
 
 Firmware compilation: `pio run -e teensy41`. Simulated checks and a successful firmware build do not replace a final physical pot/OLED/MIDI bench check. No firmware upload is performed by the tests.
 
-REVERB retains its tail across triggers and ducks its return from the dry kick. Above 65%, damped eighth-note repeats fade in; tempo changes crossfade delay taps over 50 ms. See [listening examples](daisy-kick/analysis/reverb/README.md).
+REVERB retains its tail across triggers and ducks its return from the dry kick. Above 65%, damped eighth-note repeats fade in; tempo changes crossfade delay taps over 50 ms. See [listening examples](../daisy-kick/analysis/reverb/README.md).

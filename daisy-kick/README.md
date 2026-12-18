@@ -30,7 +30,7 @@ next hit without shortening the current one. The HPF sits on the kick bus, so
 live external passthrough remains clear. MIDI CC60 controls temporary hit
 suppression, CC66 step 11's level ramp, CC62 the kick HPF, CC63 temporary decay,
 CC65 step 12's dub echo, and CC70 step 13's ground machine. See
-[controls, MIDI and limits](../HELD_FX.md).
+[controls, MIDI and limits](../docs/HELD_FX.md).
 This addition is built/tested for both boards, not uploaded.
 
 ## Dedicated FX menu
@@ -40,7 +40,7 @@ HPF/LPF, PUMP, REVERB, BITCRUSH and EROSION. The first two cycle EXT-only
 choices; the other four toggle EXT / EXT+INT, with INT-only also available
 for REVERB. Hold one second for a bar-end
 zero. Function + EROSION sets its centre frequency, shown on OLED2.
-See [controls, routing and CC protocol](../KICK_MENU2.md).
+See [controls, routing and CC protocol](../docs/KICK_MENU2.md).
 
 The previous INT-only-reverb revision was uploaded to both boards. The latest
 changes preserve effects while cycling and add EXT-only PITCH (±12 semitones,
@@ -65,7 +65,7 @@ sets a deterministic ±12-semitone tail movement; TMOD sets its reset-per-hit
 triangle rate. HARM (CC64, sine -> saw -> square) is no longer on the
 sequencer, so the oscillator is always the sine; the Seed still accepts CC64.
 Its Menu 1 knob 2 is now BPF MIX (CC75), the level of the resonant return
-bank after the distortion (see KICK_MENU2.md).
+bank after the distortion (see docs/KICK_MENU2.md).
 On retrigger, the old tail fades over 2 ms before the new transient rises.
 
 The two audio inputs are summed to mono at unity, ahead of the input gate:
@@ -183,7 +183,7 @@ recording showed the idle whine at exactly 48 kHz / block size (6 kHz with
 8-sample blocks, 3 kHz with 16), i.e. per-block CPU bursts rippling the
 supply. At 2 samples it sits at 24 kHz, above hearing.
 
-See [KICK_MENU2.md](../KICK_MENU2.md), the current
+See [KICK_MENU2.md](../docs/KICK_MENU2.md), the current
 [analysis and auditions](analysis/reverb/README.md), and
 [host harness](host/README.md). Earlier `analysis/coherent/` is historical.
 
@@ -523,4 +523,4 @@ The local dependency revisions when this source was imported were:
 
 Initialize dependency submodules and build the libraries before building this application if using a fresh checkout. The outputs are generated under `daisy-kick/build/`, with target name `midi_oled_monitor`.
 
-Consult the source's hardware and MIDI initialization sections before wiring or changing mappings. The Teensy controller's mapping is documented separately in [KICK_MENU2.md](../KICK_MENU2.md).
+Consult the source's hardware and MIDI initialization sections before wiring or changing mappings. The Teensy controller's mapping is documented separately in [KICK_MENU2.md](../docs/KICK_MENU2.md).

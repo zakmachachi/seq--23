@@ -33,7 +33,7 @@ all-FX stress run. Reset masks are pre-armed at Seed's 96-clock boundary;
 Teensy re-sends zeros as a fallback if congestion delayed the arm request.
 That fallback can be one foreground UI pass late.
 
-See [controls](../../../KICK_MENU2.md) and [build hashes](validation.json).
+See [controls](../../../docs/KICK_MENU2.md) and [build hashes](validation.json).
 
 ## Screen previews
 
