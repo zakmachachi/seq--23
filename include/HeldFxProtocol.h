@@ -10,12 +10,16 @@ constexpr uint8_t KICK_BPF_LFO=70;
 // Acid Seed 3 internal held dub tail: shortens the voice decay and opens its
 // own feedback echo, independent of the Kick Seed's CC65 effect.
 constexpr uint8_t ACID_DUB_ECHO=111;
-enum Mode : uint8_t { HPF_REPEAT, TOY, RADIO, MEMORY, METAL, BINARY, DECAY, HAZARD, MODE_COUNT };
-enum Layer : uint8_t { BPF_HELD=1, BPF_RETRIGGER=2, RATCHET=4 };
+// Pad n selects mode n-1. Pad 5 (STUTTER) is not selected as a mode any
+// more: it is the EXT_STUTTER layer, the quarter-note beat repeat on the Kick
+// Seed's audio input, so it stacks with the other pads. It was METAL.
+enum Mode : uint8_t { HPF_REPEAT, TOY, RADIO, MEMORY, STUTTER, BINARY, DECAY, HAZARD, MODE_COUNT };
+enum Layer : uint8_t { BPF_HELD=1, BPF_RETRIGGER=2, RATCHET=4, EXT_STUTTER=8 };
+constexpr uint8_t LAYER_MASK=15;
 constexpr uint32_t LEASE_MS=900, HEARTBEAT_MS=200;
 constexpr uint8_t DEFAULT_CHARACTER=127, DEFAULT_MOTION=88, DEFAULT_SIZE=64, DEFAULT_MIX=112;
 inline const char* Name(unsigned mode){
-    static const char* const names[]={"BPF/RND","TOY","RADIO","MEMORY","METAL","BINARY","DECAY","HAZARD"};
+    static const char* const names[]={"BPF/RND","TOY","RADIO","MEMORY","STUTTER","BINARY","DECAY","HAZARD"};
     return names[mode%MODE_COUNT];
 }
 inline float Smooth(float x){return x*x*(3.f-2.f*x);}

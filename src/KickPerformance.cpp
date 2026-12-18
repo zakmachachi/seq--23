@@ -866,12 +866,13 @@ void KickPerformance::renderHeldFx(Adafruit_SH1106G& d,uint32_t bpm,uint32_t now
   char title[22];snprintf(title,sizeof(title),"HOLD %u / %s",heldFx_,(mode==heldfx::HPF_REPEAT || heldFx_==10)?"KICK ONLY":"EXT ONLY");label(d,0,0,title);
   label(d,0,12,heldFx_==10?"RATCHET":heldfx::Name(mode),2);
   float beats=float(uint32_t(now-heldFxStart_))*(bpm?bpm:120)/60000.f;
-  float macro=heldfx::Gesture(beats,fast);
+  // Pad 5 repeats one beat of the audio input: the bar shows the beat.
+  float macro=heldFx_==5?beats-float(uint32_t(beats)):heldfx::Gesture(beats,fast);
   d.drawRect(3,34,122,9,SH110X_WHITE);d.fillRect(4,35,int(120*macro),7,SH110X_WHITE);
   for(unsigned i=0;i<16;++i){
     int x=2+int(i)*8;d.drawRect(x,47,5,4,SH110X_WHITE);
     if(heldFxMask_&(1u<<i))d.fillRect(x,47,5,4,SH110X_WHITE);
   }
-  label(d,0,56,heldFx_==10?"1/4 > 1/32 / BAR":heldFx_==9?"RANDOM BPF / HELD":mode==heldfx::HPF_REPEAT?(fast?"BPF + 1/8 RETRIG":"RANDOM BPF / HELD"):(fast?"BEAT GESTURE / HELD":"BAR BUILD / HELD"));
+  label(d,0,56,heldFx_==5?"EXT IN 1/4 REPEAT":heldFx_==10?"1/4 > 1/32 / BAR":heldFx_==9?"RANDOM BPF / HELD":mode==heldfx::HPF_REPEAT?(fast?"BPF + 1/8 RETRIG":"RANDOM BPF / HELD"):(fast?"BEAT GESTURE / HELD":"BAR BUILD / HELD"));
   d.setTextWrap(true);oledFlush(d);
 }

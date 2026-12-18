@@ -13,7 +13,7 @@ struct Control {
         switch(cc){
         case SELECT:lastRx=now;request=((request+256u)&~255u)|(value<=16?value:0);return true;
         case KEEPALIVE:lastRx=now;return true;
-        case LAYERS:lastRx=now;layerRequest=((layerRequest+256u)&~255u)|(value&7u);return true;
+        case LAYERS:lastRx=now;layerRequest=((layerRequest+256u)&~255u)|(value&LAYER_MASK);return true;
         case CHARACTER:character=value;return true;
         case MOTION:motion=value;return true;
         case SIZE:size=value;return true;

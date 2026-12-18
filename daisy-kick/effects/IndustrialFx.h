@@ -29,11 +29,6 @@ struct IndustrialFx {
         case RADIO:
             bands[0].Tune(1000.f+1500.f*c+250.f*motion*w,.6f+2.f*c);
             bits=12.f-7.f*c;break;
-        case METAL:{
-            const float ratios[]={1.f,1.413f,2.071f,2.713f,3.937f,5.183f};
-            float root=700.f*powf(.19f,m.size);
-            for(int i=0;i<6;++i)bands[i].Tune(root*ratios[i]*(1.f+.012f*motion*w*(i%2?1:-1)),12.f+210.f*c*c);
-            break;}
         default:break;
         }
     }
@@ -64,10 +59,6 @@ struct IndustrialFx {
             wet=Quantize(1.25f*Sat(radio*(1.5f+2*c)),bits)*(1.f-.88f*drop);
             wet+=gate*c*m.motion*(rng.Bipolar()*.024f+sinf(phase*2*PI)*.012f);
             break;}
-        case METAL:{
-            float metal=0,excite=Sat(x*(1.f+3.f*c));
-            for(int i=0;i<6;++i)metal+=bands[i].Process(excite);
-            wet=.35f*x+1.6f*metal;break;}
         case BINARY:{
             // Signed PCM16 converted through an explicitly unsigned word; no
             // shifts of negative values or implementation-defined signed casts.

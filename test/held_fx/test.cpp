@@ -52,6 +52,21 @@ int main(){
     assert(lastLayers>=0 && (lastLayers&BPF_HELD)); // key 1 still holds the BPF bit
     buttons.Clear();buttons.Service(214);
 
+    // Pad 5 (key 4) is the EXT IN stutter: a layer bit, never a selected
+    // effect, so it stacks with pad 9 and survives it in either order.
+    sender.sent.clear();buttons.Press(4);buttons.Service(215);
+    {int layersSent=-1,selectSent=-1;
+     for(auto message:sender.sent){if(message.first==LAYERS)layersSent=message.second;if(message.first==SELECT)selectSent=message.second;}
+     assert(layersSent==EXT_STUTTER && selectSent<=0 && buttons.Selected()==5);}
+    buttons.Press(8);buttons.Service(216);
+    {int layersSent=-1;for(auto message:sender.sent)if(message.first==LAYERS)layersSent=message.second;
+     assert(layersSent==(EXT_STUTTER|BPF_HELD));}
+    buttons.Release(4);buttons.Service(217);
+    {int layersSent=-1;for(auto message:sender.sent)if(message.first==LAYERS)layersSent=message.second;
+     assert(layersSent==BPF_HELD);}
+    buttons.Clear();buttons.Service(218);
+    {Control wire;wire.Handle(LAYERS,EXT_STUTTER|BPF_HELD,0);assert(uint8_t(wire.layerRequest)==(EXT_STUTTER|BPF_HELD));}
+
     // 15 shots per bar, exactly on 1/4 -> 1/8 -> 1/16 -> 1/32 boundaries.
     // Layer bits are driven directly; the Teensy need not send RATCHET.
     Control layers;engine.Reset();layers.Handle(LAYERS,RATCHET|BPF_HELD,0);

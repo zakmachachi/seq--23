@@ -48,7 +48,9 @@ private:
             if(key==8)layers|=heldfx::BPF_HELD; // step 9: random BPF held, no retrigger
             // key 9 (pad 10): the sequencer plays the roll itself on the kick
             // grid (SimpleSequencer microLaneTick), so no RATCHET layer is sent.
-            if(key!=0 && key!=8 && key!=9)wire=key+1;
+            // key 4 (pad 5): beat repeat on the Kick Seed's audio input.
+            if(key==4)layers|=heldfx::EXT_STUTTER;
+            if(key!=0 && key!=4 && key!=8 && key!=9)wire=key+1;
         }
         if(wire!=wireSelected_){wireSelected_=wire;pending_=true;}
         if(layers!=layers_){layers_=layers;layersPending_=true;}

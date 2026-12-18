@@ -22,7 +22,9 @@ These controls work from every selected sequencer channel, row and page, and
 always target the Kick Seed. Step 12's send release
 is immediate; Step 13 transitions take effect on MIDI-15 kick boundaries. They
 do not stop MIDI trigger or clock
-outputs. The other step keys keep their held industrial FX when KICK is
+outputs. Step 5 is a beat repeat on the audio input: while held, the last
+quarter note heard from the input goes round (`effects/ExtStutter.h`; it
+replaces METAL). The other step keys keep their held industrial FX when KICK is
 selected. Existing kick tails ring through step 1; changing DECAY affects the
 next hit without shortening the current one. The HPF sits on the kick bus, so
 live external passthrough remains clear. MIDI CC60 controls temporary hit
@@ -81,7 +83,9 @@ current centre and its button cycles 0–3 active sections. Both displays show
 all three centre frequencies, active or stored. The Mackie path restores the
 older body/presence shaping and dual-stage overload, with each nonlinear stage
 oversampled and the 48-sample wet latency matched by the clean path. The
-Mackie, Tube and RAT are wired the same way: the model takes the whole
+Mackie, Tube and RAT are wired the same way (the Tube's return used to have
+the kick's fundamental notched out, which left it 3.5 dB short of the other
+two in the low end at full amount; it no longer has): the model takes the whole
 kick and returns it full band at half level, and the clean kick is layered
 in beside it at half level for the sub and the strike, with no filter on
 either layer. The model's amount fades from the clean kick alone to this
@@ -196,9 +200,9 @@ kick is finished first (its FX, bus compressor and KICK GAIN), then the
 compressor mixes the input in, and nothing follows it:
 
 ```
-inputs 1 + 2 -> gate -> clocked PUMP -> sidechain compressor --+
-                                              ^ key, SC HPF    |
-kick -> FX -> bus compressor -> trim -> KICK GAIN -------------+-> outputs
+inputs 1 + 2 -> stutter (pad 5) -> gate -> clocked PUMP -> sidechain compressor --+
+                                                           ^ key, SC HPF          |
+kick -> FX -> bus compressor -> trim -> KICK GAIN --------------------------------+-> outputs
 ```
 
 There is no output limiter (it turned the whole mix, input included, down
@@ -216,13 +220,24 @@ run together (at the former 5 ms a sweep was audibly stepped, 39 dB below the
 bank's own sound; now 54 dB). A held BPF pad and the BPF LFO still move the
 centre in 5 ms.
 
-The bank's tuning work is spread evenly: a moving band is re-tuned a little
-every block, and with BPF MIX at 0 (or no layer on) the bank is not tuned at
-all. It used to re-tune every moving band once a millisecond, heard or not,
-and work done in bursts at an audible rate reaches this board's analogue
-output as noise: turning the knob was noisy even with BPF MIX at 0, although
-no output sample changed. `test/daisy_kick_low_end/bpf_glide.cpp` checks the
-glide, the silent bank and the even work.
+The bank's tuning work is the same in every block it is heard: one band is
+tuned per block, the three in turn, whether its centre is moving or not, and
+with BPF MIX at 0 (or no layer on) the bank is not tuned at all. It first
+re-tuned every moving band once a millisecond, heard or not, and work done in
+bursts at an audible rate reaches this board's analogue output as noise:
+turning the knob was noisy even with BPF MIX at 0, although no output sample
+changed. Then it tuned moving bands only, so the work began with the first
+touch of the knob and ended when the centre arrived; on the bench that first
+touch was still heard as a small noise while the BPF LFO, which never stops
+moving, was clean (not yet heard on the board with the work constant).
+
+The bank's level also moves without a corner in the waveform now: BPF MIX
+takes about 10 ms (it took under 1 ms), and the level trim for the number of
+layers fades with the layers (it stepped by 1 to 2 dB). Taking BPF MIX to 0,
+or pad 13 taking the bank over and giving it back, was a corner at -60 to
+-68 dBFS in the middle of a ringing kick and is -73 dBFS or lower.
+`test/daisy_kick_low_end/bpf_glide.cpp` checks the glide, the silent bank,
+the constant work and the corners.
 
 KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 
@@ -338,12 +353,40 @@ the 400 MHz build of the same source is clean (bench, 17 Dec 2026). The cost of
 400 MHz: with Mackie, Tube or RAT on, the first block of each kick runs past
 its slot (about 110 %, worked out from the 480 MHz bench figures).
 
+**Output handover.** The output converter's DMA reads the output buffer on
+its own clock, and libDaisy copies a block into the buffer only after the
+audio callback returns. A block that is still being computed when the DMA
+reaches its half of the buffer is played with a word left over from two
+blocks before, 4 samples old. With Mackie, Tube or RAT on, every block is
+about half as long again (34 % of its slot against 23 %, at 400 MHz, from the
+480 MHz bench figures), so if the DMA starts on a half a quarter of the way
+into the slot, one channel's first sample of every block is stale. Half the
+samples 4 late is a notch at 6 kHz with images above it: the kick, all bass,
+hardly changes, and the audio input goes dull and a little quieter, in every
+EXT IN route. That is what was heard on the bench (18 Dec 2026): the input
+dulled as soon as a distortion was above 0, and was cleaner in bypass than
+through the compressor, which takes slightly longer. Where the DMA starts was
+measured once, on the bench build at 480 MHz, at three quarters of the slot;
+it follows from the order the audio interface's two halves are started in and
+is not fixed by anything. It has not been measured on this build, so the
+explanation is the one that fits what was heard, not a measurement.
+
+`output_handover.h` takes the block's length out of it: every block is put in
+the buffer at the very start of the next call, before any work, and what
+libDaisy copies afterwards is the same block again. One block (2 samples,
+42 us) more latency. `test/output_handover/run.sh` runs it against a model of
+the DMA: as the firmware was, a block of 34 % of the slot has one stale word in
+every block when the DMA starts a quarter in; with the handover none, wherever
+the DMA starts and for blocks up to the whole slot. Not yet heard on the board.
+
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
 builds a bench firmware that prints, on USB serial once a second, cycle counts
 per stage, how many audio blocks started late or finished past their deadline,
 and what the audio input and the output carry (level, how much of it changes
 from one sample to the next, and the output minus the input it should be). It
-leaves the unused SPI and USB host drivers out to fit. With no sequencer
+leaves the unused SPI and USB host drivers out to fit. (As of 18 Dec 2026 it
+no longer fits: with the EXT IN stutter and the handover it is 976 bytes over
+the flash. Something has to come out of it before it can be used again.) With no sequencer
 attached it steps through the distortion models by itself, 8 s each: off,
 Mackie 1, off, Tube 1, off, RAT 1, off, Mackie 127; the first MIDI channel
 message stops that. Five seconds into each of those states it keeps half a

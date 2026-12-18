@@ -25,7 +25,7 @@ pad; amber marks earlier keys still held.
 | 2 | RANDOM KICK HPF | Chooses a held cutoff from 140–800 Hz on the first kick, then bypasses on the next kick after release. |
 | 3 | KICK +1 | Raises kick MIDI pitch by one semitone from the next kick until the first kick after release. |
 | 4 | PUNCH END DECAY | New hits are cut to the back-menu PUNCH END (K1 / CC67, 40–150 ms) whatever DECAY is set to, including its infinite hold: full level for the first 40%, then a smooth fall that is 30 dB below the hit's peak at PUNCH END. A hit already ringing keeps the decay it started with. |
-| 5 | INDUSTRIAL FX | KICK channel only. Reserved: the external-audio industrial FX are not in the current kick engine's audio path. |
+| 5 | EXT IN STUTTER | Beat repeat on the Kick Seed's audio input, at 1/4: while held, the last quarter note heard from the input goes round and round. It starts at once and is in step with the bar wherever in the beat the pad goes down; the kick is not repeated, and it still ducks the loop. Release returns to the live input over 3 ms. Replaces METAL. |
 | 6 | REVERSE (v1.5.0) | KICK channel only. Kicks play reversed from the next kick while held; release returns to the Menu 2 reverse setting. |
 | 7 | RANDOM CUE | KICK channel only. Rolls a new cue preset (pitch, decay, sometimes shape). Hear it with step 15, keep it with step 16. |
 | 8 | DRIVE (v1.5.0) | KICK channel only. Flips the selected Mackie/Tube amount while held: to full when it is below halfway, to clean when it is at or above halfway. Release restores the knob's value. |
@@ -47,7 +47,18 @@ channel. Changing focus does not clear an active kick performance hold.
 The external effects retain latest-held priority: pressing another external pad
 selects it at the next boundary, and releasing returns to the preceding held pad.
 Steps 1, 9 and 10 are independent kick controls, so mute + BPF + roll
-can be held together in any press order. Pads 9 and 13 can be held together:
+can be held together in any press order. Pad 5 is independent too: the stutter
+runs on the audio input whatever else is held.
+
+Pad 5's loop is one quarter note of the Seed's own MIDI clock, measured in
+samples between quarter-note edges (the mean of up to eight beats). Before two
+edges have been seen, and with no clock, it uses the last tempo. The loop is the
+input one beat back, frozen: what is repeated is always the last beat that was
+heard, so a second press soon after a release repeats the loop and the input
+that followed it, in step. It sits first on the input, ahead of the gate, PUMP
+and the EXT IN compressor, and works on every EXT IN route including the
+bypass. Its memory (1.25 s) is in the Seed's internal RAM, and it needs a full
+beat of it: a tempo under 50 BPM repeats 1.2 s. Pads 9 and 13 can be held together:
 pad 13's sweep wins while both are held (one band, pad 9's random layers are
 suspended); lifting 13 with 9 still held returns pad 9's rolled bands at once,
 and lifting both restores the saved Menu 2 BPF (layer count and centres). Pad 9 starts/stops on a kick or quarter boundary.
@@ -137,7 +148,7 @@ All CCs use **channel 15**; the existing receiver and its USART3 IRQ are unchang
 | 83 | SIZE | 0–127, default 64; cavity scale, fragment length or degradation/release time, depending on effect |
 | 84 | MIX | 0–127, default 112; smoothed dry/wet blend |
 | 85 | Held-state keepalive | Any value; send at least every 200–500 ms while holding |
-| 86 | Independent kick layers | Bit 0: pad 1 BPF; bit 1: pad 9 BPF/retrigger; bit 2: ratchet (no longer sent: pad 10 is a sequencer roll); 0 clears |
+| 86 | Independent held layers | Bit 0: pad 1 BPF; bit 1: pad 9 BPF/retrigger; bit 2: ratchet (no longer sent: pad 10 is a sequencer roll); bit 3: pad 5, the EXT IN stutter; 0 clears |
 | 63 | Pads 4/12 PUNCH END decay | ≥64 while held: new hits end at PUNCH END (CC67) |
 | 70 | Pad 13 BPF LFO | ≥64 while held; 0 releases |
 
@@ -168,14 +179,12 @@ HAZARD are the main extra CPU candidates; MEMORY/BINARY are lighter. Existing
 Host timings do **not** establish a Seed CPU percentage: profile on hardware
 with the heaviest existing Mackie/FX settings before relying on every combination.
 
-Deliberate approximations: METAL uses six modal filters rather than physical modelling;
-MEMORY is a bounded, crossfaded glitch sampler, not transparent time stretching.
+Deliberate approximations: MEMORY is a bounded, crossfaded glitch sampler, not transparent time stretching.
 Its variable delays and the intentional resonances are coloration, not a promise
 of phase-transparent wet/dry mixing. The hardware's existing mono architecture is
 preserved. CHIPMUNK and NIGHTCORE are excluded as requested.
 
-Tune by ear first: RADIO level and intensity (CC81/84), METAL object size
-(CC83), MEMORY fragment length (CC83), DECAY degradation time (CC83), and HAZARD
+Tune by ear first: RADIO level and intensity (CC81/84), MEMORY fragment length (CC83), DECAY degradation time (CC83), and HAZARD
 activity (CC81/82). The defaults favour controlled levels; the procedural layer
 is intentionally quieter than the original audio.
 

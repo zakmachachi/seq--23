@@ -15,11 +15,21 @@
 //      does no tuning work at all. (It used to re-tune 1000 times a second
 //      while the knob moved, heard or not: bursts of work at an audible
 //      rate, which this board's analogue output picks up as noise.)
-//   5. Heard and moving, a band is re-tuned every block (even work, at the
-//      24 kHz block rate), never several bands' worth in one burst; settled,
-//      it is not re-tuned.
+//   5. Heard, the bank tunes exactly one band in every block, its centres
+//      moving or settled, one knob moved or all three: the same work in
+//      every block. (It tuned every moving band in every block and a
+//      settled one not at all, so the work started with the first touch of
+//      the knob and stopped when the centre arrived.) Silent, it tunes
+//      nothing.
+//   6. The bank's level changes without a corner in the waveform: BPF MIX
+//      taken to 0, and pad 13's LFO taking the bank over and giving it back
+//      (three layers on, transport stopped, in the middle of a ringing
+//      kick), each stay under -70 dBFS. (BPF MIX moved in under a
+//      millisecond and the trim for the number of layers stepped: -60, -63
+//      and -68 dBFS.)
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <cstring>
 #include <vector>
 #define main firmware_main
@@ -107,24 +117,61 @@ int main()
         printf("%s  BPF MIX 0, knob swept: %zu output samples change, the bank re-tunes %u times\n", ok ? "PASS" : "FAIL", differ, tunes);
         fail |= !ok;
     }
-    // 5: even work while a band moves
+    // 5: the same work in every block the bank is heard
     {
-        Boot(127); Render(48000);
-        uint32_t before = macro_bpf_return_bank.coefficient_updates;
-        Render(4800);
-        const uint32_t settled = macro_bpf_return_bank.coefficient_updates - before;
-        CC(CC_BPF_LAYER1_FREQUENCY, 60);
-        uint32_t most = 0, least = 99, total = 0;
-        for(int block = 0; block < 1200; ++block)          // 50 ms, block by block
+        auto Count = [](int blocks, uint32_t& least, uint32_t& most)
         {
-            before = macro_bpf_return_bank.coefficient_updates;
-            Render(2);
-            const uint32_t n = macro_bpf_return_bank.coefficient_updates - before;
-            most = n > most ? n : most; least = n < least ? n : least; total += n;
-        }
-        ok = settled == 0 && most == 1 && least == 1;
-        printf("%s  bank heard: settled it re-tunes %u times in 100 ms; with the knob moved, each of the next 1200 blocks re-tunes %u to %u bands\n",
-               ok ? "PASS" : "FAIL", settled, least, most);
+            least = 99; most = 0;
+            for(int block = 0; block < blocks; ++block)
+            {
+                const uint32_t before = macro_bpf_return_bank.tunes;
+                Render(2);
+                const uint32_t n = macro_bpf_return_bank.tunes - before;
+                most = n > most ? n : most; least = n < least ? n : least;
+            }
+        };
+        uint32_t s0, s1, k0, k1, a0, a1, z0, z1;
+        Boot(127); Render(48000);
+        Count(2400, s0, s1);                               // settled
+        CC(CC_BPF_LAYER1_FREQUENCY, 60);
+        Count(1200, k0, k1);                               // one knob moved
+        CC(CC_BPF_LAYER_COUNT, 127); Render(38400);
+        CC(CC_BPF_LAYER1_FREQUENCY, 30); CC(CC_BPF_LAYER1_FREQUENCY + 1, 90); CC(CC_BPF_LAYER1_FREQUENCY + 2, 110);
+        Count(1200, a0, a1);                               // all three moved
+        Boot(0); Render(48000);
+        CC(CC_BPF_LAYER1_FREQUENCY, 60);
+        Count(1200, z0, z1);                               // silent
+        ok = s0 == 1 && s1 == 1 && k0 == 1 && k1 == 1 && a0 == 1 && a1 == 1 && z0 == 0 && z1 == 0;
+        printf("%s  bands tuned per block, least to most: bank heard and settled %u to %u, one knob moved %u to %u, all three moved %u to %u; bank silent %u to %u\n",
+               ok ? "PASS" : "FAIL", s0, s1, k0, k1, a0, a1, z0, z1);
+        fail |= !ok;
+    }
+    // 6: no corner when the bank's level changes
+    {
+        const size_t T = 19200 * 5 + 4800;                 // 100 ms after a kick
+        auto Session = [&](std::function<void(size_t)> event)
+        {
+            Boot(64); CC(CC_BPF_LAYER_COUNT, 127); CC(CC_BPF_LAYER1_FREQUENCY + 1, 70); CC(CC_BPF_LAYER1_FREQUENCY + 2, 100);
+            std::vector<float> out;
+            for(size_t n = 0; n < 48000 * 3; n += 2){ event(n); Render(2, &out); }
+            return out;
+        };
+        // The second difference of (event - no event) over 30 ms, in dBFS.
+        auto Corner = [&](const std::vector<float>& a, const std::vector<float>& b, size_t from)
+        {
+            double worst = 0;
+            for(size_t i = from; i < from + 1440; ++i)
+                worst = fmax(worst, fabs((a[i] - b[i]) - 2.0 * (a[i - 1] - b[i - 1]) + (a[i - 2] - b[i - 2])));
+            return 20 * log10(worst + 1e-12);
+        };
+        const std::vector<float> none = Session([](size_t){});
+        const double mix = Corner(Session([&](size_t n){ if(n == T) CC(CC_BPF_RETURN_MIX, 0); }), none, T);
+        const std::vector<float> lfo = Session([&](size_t n){ if(n == T) CC(CC_KICK_BPF_LFO, 127); if(n == T + 9600) CC(CC_KICK_BPF_LFO, 0); });
+        const std::vector<float> held = Session([&](size_t n){ if(n == T) CC(CC_KICK_BPF_LFO, 127); });
+        const double on = Corner(lfo, none, T), off = Corner(lfo, held, T + 9600);
+        ok = mix < -70 && on < -70 && off < -70;
+        printf("%s  sharpest corner in the waveform: BPF MIX to 0 %.1f dBFS, pad 13 taking the bank over %.1f dBFS, giving it back %.1f dBFS\n",
+               ok ? "PASS" : "FAIL", mix, on, off);
         fail |= !ok;
     }
     return fail;

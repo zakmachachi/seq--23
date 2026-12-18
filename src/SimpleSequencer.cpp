@@ -1364,7 +1364,8 @@ void SimpleSequencer::onKeyPress(uint8_t row, uint8_t col){
     if(i==15){kickPresetPending=2;pendingToggle[i]=false;heldStep=-1;return;} // step 16: commit cue
   }
 
-  // Held-FX pads (5, 9, 10) on the KICK row only.
+  // Held-FX pads on the KICK row only: 5 (beat repeat on the Kick Seed's
+  // audio input), 9 and 10.
   // Claim before Function shortcuts/pattern editing, so FX cannot alter steps.
   heldFxButtons.Scope(1);
   if(kickPads && heldFxButtons.Press(i)){

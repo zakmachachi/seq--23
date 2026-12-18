@@ -35,6 +35,9 @@ tail -1 "$work/return_bank.txt"
 "${CXX:-c++}" -std=c++17 -O2 -w \
   -I "$root/daisy-kick/host/stubs" "$here/bpf_glide.cpp" -o "$work/bpf_glide"
 "$work/bpf_glide"
+"${CXX:-c++}" -std=c++17 -O2 -w \
+  -I "$root/daisy-kick/host/stubs" "$here/tube_low.cpp" -o "$work/tube_low"
+"$work/tube_low"
 "${CXX:-c++}" -std=c++17 -O2 -w -fsanitize=address,undefined \
   -I "$root/daisy-kick/host/stubs" "$here/reliability.cpp" -o "$work/reliability"
 "$work/reliability"

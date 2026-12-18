@@ -8,10 +8,12 @@
 #include "erosion_fx.h"
 #include "external_pitch_fx.h"
 #include "input_gate.h"
+#include "output_handover.h"
 #include "../include/FixedDelayTap.h"
 #include "../include/KickShapeModel.h"
 #include "../include/RatDistortion.h"
 #include "effects/HeldFxEngine.h"
+#include "effects/ExtStutter.h"
 #include "effects/KickBpfLfo.h"
 #include "../include/SoftSynthProtocol.h"
 #include "../include/ExtInProtocol.h"
@@ -28,6 +30,17 @@ UART_HandleTypeDef midi_uart;
 static MidiRxQueue midi_rx;
 static volatile uint32_t midi_uart_errors = 0;
 static volatile uint32_t audio_max_cycles = 0, audio_overruns = 0;
+#if defined(__arm__)
+// The audio interface's two DMA streams (libDaisy gives SAI1 streams 0 and
+// 1 of DMA1); the one whose direction is memory to peripheral is the output.
+static inline DMA_Stream_TypeDef* SaiTxStream()
+{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream0 : DMA1_Stream1; }
+static inline DMA_Stream_TypeDef* SaiRxStream()
+{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream1 : DMA1_Stream0; }
+// Each block reaches the converter at the start of the next call, whatever
+// it took to compute (output_handover.h).
+static OutputHandover output_handover;
+#endif
 // Overload guard: when audio blocks keep running close to their deadline the
 // main loop gets no time to parse MIDI and the whole machine feels frozen.
 // The audio callback then fades the Mackie/Tube character out for a moment
@@ -123,10 +136,8 @@ static uint8_t bench_cc[128];
 // where the DMA stood, in words past the block being written, at the start.
 static uint32_t bench_tx_lead[8], bench_tx_taken[5], bench_half_start, bench_words;
 static volatile uint32_t bench_tx_lead_seen[8], bench_tx_taken_seen[5];
-static inline DMA_Stream_TypeDef* BenchTxStream()
-{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream0 : DMA1_Stream1; }
-static inline DMA_Stream_TypeDef* BenchRxStream()
-{ return ((DMA1_Stream0->CR >> 6) & 3u) == 1u ? DMA1_Stream1 : DMA1_Stream0; }
+static inline DMA_Stream_TypeDef* BenchTxStream(){ return SaiTxStream(); }
+static inline DMA_Stream_TypeDef* BenchRxStream(){ return SaiRxStream(); }
 static uint32_t prof_last_start, prof_gap_max, prof_gap_late;
 // A block has one block period from its interrupt to hand its samples back.
 // prof_finish_*: how late it started (gap beyond one period) plus how long it
@@ -270,6 +281,18 @@ static InputGate external_input_gate;
 static volatile uint8_t ext_in_route = 0;
 static float ext_bypass_mix = 0.0f;
 static bool ext_was_bypassed = false;
+/* Pad 5: quarter-note beat repeat on the audio input (effects/ExtStutter.h).
+ * Its one beat of memory is 240 KB, more than the main RAM has left, and the
+ * SDRAM is an outside bus written on every sample. It sits in the second
+ * internal RAM bank instead, above the bank's first 32 KB: that part is set
+ * up uncached for libDaisy's audio and MIDI DMA buffers, which the name of
+ * the section keeps ahead of this in the link. The bank is not cleared at
+ * start-up; the stutter never reads what it has not written. */
+#if defined(__arm__)
+__attribute__((section(".sram1_bss_ext_stutter"), aligned(32768)))
+#endif
+static float ext_stutter_ring[ExtStutter::N];
+static ExtStutter ext_stutter;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
 // gate: a source on either socket is heard, and one on input 1 alone is at
 // the level it always was. (Input 2 used to be muted because its socket
@@ -383,6 +406,11 @@ static volatile float param_mackie_gain_target  = 0.65f;
 static volatile float param_tube_gain_target = 0.60f;
 static volatile float param_bpf_return_target   = 4.00f;
 static constexpr float PARAM_GAIN_SLEW = 0.06f;
+// BPF MIX: about 10 ms (per sample of the block, so any block length). At
+// the gain slew above it moved in under a millisecond: a held pad or the LFO
+// bringing the bank in, or the knob going to 0, was a corner in the waveform
+// at -60 dBFS.
+static constexpr float PARAM_BPF_RETURN_SLEW = 0.002f;
 
 /* Reverb control is normalized 0..1; dry remains at unity. */
 static constexpr float REVERB_AMOUNT_MAX = 1.0f;
@@ -446,10 +474,11 @@ static constexpr float CHARACTER_AMOUNT_SMOOTH_MS = 18.0f;
  */
 static constexpr float CHARACTER_HEAVY_PROCESS_EPSILON = 0.0005f;
 
-/* Old (v1.4.0 / a775d46) Tube return management, restored with the old Tube:
- * the Tube is an additive dirty lane. Its return loses DC/infrasonics, then
- * the settled kick fundamental, so the clean kick stays authoritative at f0
- * while the Tube's 2f/3f/4f harmonics come through. */
+/* The Tube's return loses DC and infrasonics only. It used to lose the
+ * kick's fundamental as well (a notch on it, from the engine where the Tube
+ * was added on top of a full-level clean kick). In the layered kick the
+ * clean kick is at half level at full amount, so the notch left the Tube
+ * with 3.5 dB less low end than the Mackie and the RAT. */
 static constexpr float CHARACTER_RETURN_DC_POLE_A = 0.99738543f; /* ~20 Hz */
 static constexpr float CHARACTER_FUNDAMENTAL_NOTCH_Q = 1.80f;
 static constexpr float DIRTY_POST_GAIN_DRY = 0.90f;
@@ -1916,7 +1945,7 @@ struct Biquad
     }
 
 
-    // Restored from v1.4.0: the Tube return's fundamental notch.
+    // A notch: the BPF bank's feed loses the kick's fundamental.
     void SetNotch(float frequency,
                   float q)
     {
@@ -4596,6 +4625,7 @@ struct MacroBpfReturnBank
         float a1 = 0.f, a2 = 0.f, a3 = 0.f, k = 0.f;
         float d1 = 0.f, d2 = 0.f, d3 = 0.f, dk = 0.f;
         float t1 = 0.f, t2 = 0.f, t3 = 0.f, tk = 0.f;
+        unsigned ramp = 0;      // samples left of the move to t1..tk
         void Clear(){ ic1 = ic2 = 0.f; }
         void Target(float hz, float q, bool snap, unsigned ramp)
         {
@@ -4603,9 +4633,10 @@ struct MacroBpfReturnBank
             const float g = BankTan(half_w);
             tk = 1.f / q;
             t1 = 1.f / (1.f + g * (g + tk)); t2 = g * t1; t3 = g * t2;
-            if(snap){ a1 = t1; a2 = t2; a3 = t3; k = tk; d1 = d2 = d3 = dk = 0.f; return; }
+            if(snap){ a1 = t1; a2 = t2; a3 = t3; k = tk; d1 = d2 = d3 = dk = 0.f; this->ramp = 0; return; }
             const float inv = 1.f / float(ramp);
             d1 = (t1 - a1) * inv; d2 = (t2 - a2) * inv; d3 = (t3 - a3) * inv; dk = (tk - k) * inv;
+            this->ramp = ramp;
         }
         void Step(bool last)
         {
@@ -4625,12 +4656,14 @@ struct MacroBpfReturnBank
     Band bands[3];
     float current_hz[3] = {330.f, 700.f, 1450.f};
     float configured_hz[3] = {};
-    uint32_t coefficient_updates = 0;
+    uint32_t coefficient_updates = 0;   // centres moved (for the tests)
+    uint32_t tunes = 0;                 // bands tuned in Update() (for the tests)
     float layer_gain[3] = {}, layer_tilt[3] = {1.f, 1.f, 1.f}, layer_mids[3] = {1.f, 1.f, 1.f};
     float feed_hp_1 = 0.f, feed_hp_2 = 0.f;
     Biquad feed_notch;
     float notch_hz = 0.f;
-    unsigned ramp_samples = 0;
+    float count_gain = 1.f;     // level trim for the number of layers, smoothed
+    unsigned turn = 0;          // the band Update() tunes next
     bool idle = true;
     // Two poles at 120 Hz: expf(-2*pi*120/48000).
     static constexpr float FEED_HP_POLE_A = 0.98441477f;
@@ -4682,20 +4715,28 @@ struct MacroBpfReturnBank
         }
         ClearFeed();
         if(notch_hz == 0.f) SetFundamental(55.f);
-        ramp_samples = 0;
+        count_gain = CountGain(macro_bpf_layer_count_latched);
+        turn = 0;
         idle = true;
     }
+    static float CountGain(int count){ return count >= 3 ? 0.80f : (count == 2 ? 0.89f : 1.0f); }
     /* Called once a block. Each centre glides to its target: in 5 ms for a
      * pad or the LFO, slower while the knob is moving (see BPF_KNOB_GLIDE_A).
      *
-     * The work is spread evenly: a moving centre is re-tuned a little every
-     * block, and a bank that is adding nothing is not tuned at all. It used
-     * to re-tune all moving bands together once a millisecond, sinf, cosf
-     * and log1pf each, whether or not the bank was heard: a burst of work
-     * 1000 times a second while a centre moved, and work in bursts at an
-     * audible rate reaches this board's analogue output as noise (which is
-     * why the audio blocks are 2 samples long). Turning the BPF knob was
-     * noisy even with BPF MIX at 0. */
+     * The work is the same in every block the bank is heard: one band is
+     * tuned per block, the three in turn, whether its centre is moving or
+     * not, and its coefficients move to the new values over the three
+     * blocks until its next turn. A bank that is adding nothing is not
+     * tuned at all.
+     *
+     * Work in bursts at an audible rate reaches this board's analogue
+     * output as noise (which is why the audio blocks are 2 samples long).
+     * The bank first re-tuned all moving bands together once a millisecond,
+     * heard or not: turning the BPF knob was noisy even with BPF MIX at 0.
+     * Then it tuned every moving band in every block and a settled one not
+     * at all: even while a centre moved, but the work started with the
+     * first touch of the knob and stopped when the centre arrived, where
+     * the BPF LFO, which never stops, was clean. */
     void Update(unsigned samples = 8)
     {
         for(int i = 0; i < 3; ++i)
@@ -4710,24 +4751,24 @@ struct MacroBpfReturnBank
             for(int i = 0; i < 3; ++i) current_hz[i] = macro_bpf_target_hz[i];
             return;
         }
-        if(ramp_samples){ for(Band& band : bands) band.Step(true); ramp_samples = 0; }
-        bool changed = false;
-        for(int i = 0; i < 3; ++i)
+        const int i = int(turn);
+        turn = (turn + 1u) % 3u;
+        const unsigned span = 3u * samples;   // until this band's next turn
+        const float target = macro_bpf_target_hz[i];
+        if(current_hz[i] != target)
         {
-            const float target = macro_bpf_target_hz[i];
-            if(current_hz[i] == target && configured_hz[i] == target) continue;
-            // 1 - exp(-x) for x = block length / glide time, as x / (1 + x/2).
-            const float x = float(samples) * (1.f / 48.f) *
+            // 1 - exp(-x) for x = time since the last turn / glide time, as
+            // x / (1 + x/2).
+            const float x = float(span) * (1.f / 48.f) *
                 (macro_bpf_knob_glide_samples[i] ? BPF_KNOB_GLIDE_A : .2f);
             current_hz[i] += (target - current_hz[i]) * (x / (1.f + .5f * x));
             // Land exactly, but only from very close: a target that creeps
             // every block (a slow sweep) must not be caught up in one step.
             if(fabsf(target - current_hz[i]) < target * .000002f) current_hz[i] = target;
-            Tune(i, current_hz[i], false, samples);
             ++coefficient_updates;
-            changed = true;
         }
-        if(changed) ramp_samples = samples;
+        Tune(i, current_hz[i], false, span);
+        ++tunes;
     }
     // Returns what to add to the kick.
     float Process(float feed, float mix)
@@ -4748,23 +4789,24 @@ struct MacroBpfReturnBank
         {
             // Heard again: the centres are on their targets (Update), tune
             // any band that moved while the bank was silent.
-            for(int i = 0; i < 3; ++i)
-                if(configured_hz[i] != current_hz[i]) Tune(i, current_hz[i], true);
-            ramp_samples = 0;
+            for(int i = 0; i < 3; ++i) Tune(i, current_hz[i], true);
+            count_gain = CountGain(count);
             idle = false;
         }
         feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_1);
         feed = HighPassFixedPole(feed, FEED_HP_POLE_A, feed_hp_2);
         feed = feed_notch.Process(feed);
         const float source = SoftClip(feed * (FEED_GAIN * 1.80f));
-        const float count_compensation = count >= 3 ? 0.80f : (count == 2 ? 0.89f : 1.0f);
-        const bool ramping = ramp_samples > 0;
-        const bool last = ramp_samples == 1;
         constexpr float layer_smooth_a = 0.99135701f; // ~2.4 ms
+        // The trim for the number of layers moves with the layers: it
+        // stepped, a 1 to 2 dB jump in the bank's level (a click) whenever
+        // the count changed.
+        const float count_target = CountGain(count);
+        count_gain = count_target + (count_gain - count_target) * layer_smooth_a;
         float added = 0.f;
         for(int i = 0; i < 3; ++i)
         {
-            if(ramping) bands[i].Step(last);
+            if(bands[i].ramp){ bands[i].Step(bands[i].ramp == 1); --bands[i].ramp; }
             const float target = i < count ? 1.f : 0.f;
             layer_gain[i] = target + (layer_gain[i] - target) * layer_smooth_a;
             if(target == 0.f && layer_gain[i] < .0001f)
@@ -4777,8 +4819,7 @@ struct MacroBpfReturnBank
             added += band * layer_gain[i] * (0.31f + float(i) * 0.055f) *
                      layer_mids[i] * layer_tilt[i];
         }
-        if(ramping) --ramp_samples;
-        added *= mix * count_compensation * RETURN_LEVEL;
+        added *= mix * count_gain * RETURN_LEVEL;
         if(isfinite(added)) return added;
         for(Band& band : bands) band.Clear();
         ClearFeed();
@@ -5353,9 +5394,7 @@ static constexpr float TUBE_BLOCKING_RECOVER_A = 0.0000868f; /* ~60 ms at the 4x
  * 0.96 at 0.3/0.8, old engine 0.81 -> 0.86 -> 0.94).
  */
 // Sets the Tube's return to the level of the Mackie's and RAT's distorted
-// kick (within 1.5 dB rms at full amount). The return carries only what the
-// stage adds, with the fundamental notched out, so it needs more gain than
-// they do to weigh the same in the layered kick.
+// kick (within 1.5 dB rms at full amount).
 static constexpr float TUBE_OUTPUT_GAIN = 1.25f;
 
 
@@ -5625,14 +5664,12 @@ struct MacroCharacterProcessor
 
     void PrepareMackie() { mackie.Reset(); }
     CharacterAlignment tube_alignment;
-    // Old Tube return path: DC/infrasonic high-pass and fundamental notch.
+    // Tube return path: DC/infrasonic high-pass.
     float tube_return_dc_state = 0.0f;
-    Biquad tube_fundamental_notch;
-    float tube_notch_hz = 0.0f;
     void PrepareTube()
     {
         tube.Reset(); tube_alignment.Reset(24);
-        tube_return_dc_state = 0.0f; tube_fundamental_notch.Reset();
+        tube_return_dc_state = 0.0f;
     }
     bool rat_idle = false;
     // Two more tone poles at 2.8 kHz (192 kHz rate) and a level trim, on
@@ -5656,15 +5693,6 @@ struct MacroCharacterProcessor
         rat.Reset();rat.SetSampleRate(SAMPLE_RATE);rat_knee.Reset();
         rat_oversampling.ClearOutput();
         rat_alignment.Reset(48-24-5); // the two tone poles delay the wet ~5 samples
-    }
-    // Track the settled kick fundamental so the Tube return leaves it to
-    // the clean kick (called on every kick trigger).
-    void SetFundamental(float hz)
-    {
-        hz = ClampAdded(hz, 24.0f, 120.0f);
-        if(fabsf(hz - tube_notch_hz) < 0.01f) return;
-        tube_notch_hz = hz;
-        tube_fundamental_notch.SetNotch(hz, CHARACTER_FUNDAMENTAL_NOTCH_Q);
     }
 
     void Reset()
@@ -5714,7 +5742,7 @@ struct MacroCharacterProcessor
             float target = character_shed_active ? 0.0f : Clamp01Added(macro_tube_amount);
             tube_amount_smoothed = SmoothAmount(tube_amount_smoothed, target);
             // The v1.4.0 / a775d46 Tube stage. The amount raises the drive
-            // (up to 6x); the return then loses DC and the kick fundamental.
+            // (up to 6x); the return then loses DC, and keeps its low end.
             // Its level follows the amount in ProcessWet, like the other
             // two models.
             const float amount = tube_amount_smoothed <= CHARACTER_HEAVY_PROCESS_EPSILON
@@ -5722,7 +5750,6 @@ struct MacroCharacterProcessor
             const float drive = 1.0f + amount * CHARACTER_AMOUNT_DRIVE_RANGE;
             float wet = tube.Process(input * drive, amount);
             wet = HighPassFixedPole(wet, CHARACTER_RETURN_DC_POLE_A, tube_return_dc_state);
-            wet = tube_fundamental_notch.Process(wet);
             float post = DIRTY_POST_GAIN_DRY + (DIRTY_POST_GAIN_WET - DIRTY_POST_GAIN_DRY) * amount;
             if(post < 0.62f) post = 0.62f;
             wet = tube_alignment.Process(wet * post);   // match the 48-sample dry delay
@@ -8590,6 +8617,25 @@ static void AudioCallback(
 {
 #if defined(__arm__)
     uint32_t cycle_start=DWT->CYCCNT;
+    // First thing: the block made in the last call goes to the converter.
+    int32_t* handover_tx = nullptr;
+    uint32_t handover_half = 0;
+    {
+        const uint32_t words = uint32_t(size) * 4u;
+        DMA_Stream_TypeDef* const tx_stream = SaiTxStream();
+        const uintptr_t base = uintptr_t(tx_stream->M0AR);
+        // Only libDaisy's own output buffer: in the uncached first 32 KB of
+        // the second RAM bank, one circular buffer of two halves.
+        if(size <= OutputHandover::MAX && base >= 0x30000000u &&
+           base + words * 4u <= 0x30008000u && tx_stream->NDTR <= words)
+        {
+            const uint32_t rx_pos = (words - SaiRxStream()->NDTR) % words;
+            handover_half = rx_pos >= words / 2u ? 0u : words / 2u;
+            handover_tx = reinterpret_cast<int32_t*>(base);
+            output_handover.Begin(handover_tx, handover_half, unsigned(size),
+                                  [](float x){ return f2s24(x); });
+        }
+    }
 #endif
     PROF_START();
 #if KICK_CPU_PROFILE && defined(__arm__)
@@ -8641,6 +8687,12 @@ static void AudioCallback(
         static_cast<unsigned>(size));
     if(held_fx_engine.ratchetTrigger || held_fx_engine.retriggerTrigger)
         kick_trigger_pending = true;
+#if KICK_AUDIO_IN
+    // Pad 5 repeats the last quarter note of the audio input while held.
+    if(quarter_edge) ext_stutter.Edge();
+    const bool ext_stutter_held =
+        (held_fx_engine.layers & heldfx::EXT_STUTTER) != 0;
+#endif
 
     // Pad 9 holds a random three-layer BPF; pad 13 sweeps one full-gain band
     // once per bar. Both borrow the Menu 2 BPF and restore it on release.
@@ -8738,8 +8790,6 @@ static void AudioCallback(
         // the decay that was already in progress.
         const bool suppress_new_hit = kick_temp_mute_target &&
                                       !external_kick_mode_target;
-        // The restored Tube return notches out this hit's fundamental.
-        macro_character_processor.SetFundamental(kick_frequency);
         macro_bpf_return_bank.SetFundamental(kick_frequency);
         ext_sidechain.SetFundamental(kick_frequency);
         if(!external_kick_mode_target && !suppress_new_hit)
@@ -8780,7 +8830,7 @@ static void AudioCallback(
         float target = param_bpf_return_target;
         if(raw_bpf_engaged && target < PARAM_BPF_RETURN_DEFAULT)
             target = PARAM_BPF_RETURN_DEFAULT;
-        mix += (target - mix) * PARAM_GAIN_SLEW;
+        mix += (target - mix) * fminf(1.0f, float(size) * PARAM_BPF_RETURN_SLEW);
         if(fabsf(target - mix) < .0001f) mix = target; // lands on 0 exactly
         param_bpf_return = mix;
     }
@@ -8810,6 +8860,11 @@ static void AudioCallback(
                        + in[EXTERNAL_INPUT_CHANNEL_2][i] * EXTERNAL_INPUT_2_GAIN;
 #endif
         if(!std::isfinite(external)) external = 0.0f;
+        // Pad 5's beat repeat comes first, so it is heard on every route,
+        // the bypass included, and the kick ducks the loop like the input.
+        // Not held, it returns the sample it was given.
+        external = ext_stutter.Process(external, ext_stutter_held,
+                                       perf_quarter_note_ms);
         // The inputs as they arrived: what the bypass sends to the mix.
         const float external_direct = external;
         const uint8_t ext_route = ext_in_route;
@@ -9095,8 +9150,17 @@ static void AudioCallback(
             }
         }
 #endif
+#if defined(__arm__)
+        // What libDaisy copies in after this call is the block already
+        // handed over above; this sample goes out at the start of the next.
+        const float handed = handover_tx
+            ? output_handover.Swap(unsigned(i), output_sample) : output_sample;
+        out[KICK_OUTPUT_CHANNEL][i] = handed;
+        out[EXTERNAL_OUTPUT_CHANNEL][i] = handed;
+#else
         out[KICK_OUTPUT_CHANNEL][i] = output_sample;
         out[EXTERNAL_OUTPUT_CHANNEL][i] = output_sample;
+#endif
 
         if(raw_kick_age_samples != UINT32_MAX && raw_kick_age_samples < UINT32_MAX - 1)
             ++raw_kick_age_samples;
@@ -9118,6 +9182,9 @@ static void AudioCallback(
     }
 
 #if defined(__arm__)
+    if(handover_tx)
+        output_handover.End(handover_tx, handover_half, unsigned(size),
+                            [](float x){ return f2s24(x); });
     uint32_t raw_elapsed = DWT->CYCCNT - cycle_start;
     if(raw_elapsed > audio_max_cycles) audio_max_cycles = raw_elapsed;
     uint32_t raw_budget = uint32_t(SystemCoreClock / 48000u * size);
@@ -9666,6 +9733,7 @@ static void ResetAudioDspState()
 {
     ResetEuroOutputs();
     external_input_gate.Reset();
+    ext_stutter.Reset(ext_stutter_ring);
     ext_in_route = 0; ext_bypass_mix = 0.0f; ext_was_bypassed = false;
     ext_sidechain.Reset();
     ext_sidechain_key = 0.0f;
@@ -9740,6 +9808,14 @@ int main(void)
     // from their own PLLs, and every budget here is worked out from
     // SystemCoreClock.
     hw.Init(KICK_480MHZ);
+#if defined(__arm__)
+    // The stutter's ring runs through all three parts of the second RAM
+    // bank. libDaisy turns their clocks on only in a build it is not built
+    // as (DATA_IN_D2_SRAM), and uses just the first part itself.
+    __HAL_RCC_D2SRAM1_CLK_ENABLE();
+    __HAL_RCC_D2SRAM2_CLK_ENABLE();
+    __HAL_RCC_D2SRAM3_CLK_ENABLE();
+#endif
     InitEuroOutputs();
 
 
