@@ -596,6 +596,8 @@ uint8_t SimpleSequencer::extInWireValue(uint8_t i) const {
   // ROUTE: idle outside EXT IN (the Seed's input gate is then in the path),
   // in use inside it, or the bypass.
   if(i==7)return !extInMode?extin::ROUTE_IDLE:extInBypass?extin::ROUTE_BYPASS:extin::ROUTE_IN_USE;
+  // HPF: the input's 90 Hz high-pass, off outside EXT IN.
+  if(i==8)return extInMode&&extInHpf?127:0;
   if(i>6)return 0;
   if(!extInMode&&uint8_t(extin::ENABLE+i)==extin::LEVEL)return extin::DEFAULT_LEVEL;
   return extInValue[i-1]&127;
@@ -604,7 +606,7 @@ uint8_t SimpleSequencer::extInWireValue(uint8_t i) const {
 // Through the kick CC path (sendPerformanceCC, which refuses while the UART is
 // short of room for a note), so a knob move can never delay a kick. What is
 // refused stays pending for flushExtInCC() from the foreground loop.
-void SimpleSequencer::queueExtInCC(uint8_t mask){
+void SimpleSequencer::queueExtInCC(uint16_t mask){
   extInPending|=mask&EXTIN_ALL;
   flushExtInCC();
 }
@@ -613,17 +615,18 @@ void SimpleSequencer::flushExtInCC(){
   while(extInPending){
     const uint8_t i=(uint8_t)__builtin_ctz(extInPending);
     if(!sendPerformanceCC(this,uint8_t(extin::ENABLE+i),extInWireValue(i)))return;
-    extInPending&=uint8_t(~(1u<<i));
+    extInPending&=uint16_t(~(1u<<i));
   }
 }
 
-// K1 DEPTH (press: on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL,
-// K6 SC HPF (fully left: AUTO). Only a change is sent.
+// K1 DEPTH (press: on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL
+// (press: the input's 90 Hz high-pass), K6 SC HPF (fully left: AUTO; press:
+// bypass). Only a change is sent.
 void SimpleSequencer::adjustExtIn(uint8_t pot,int ticks){
   if(!extInPage()||pot>5)return;
   const uint8_t v=(uint8_t)constrain((int)extInValue[pot]+ticks,0,127);
   if(v==extInValue[pot])return;
-  extInValue[pot]=v;queueExtInCC(uint8_t(1u<<(pot+1)));
+  extInValue[pot]=v;queueExtInCC(uint16_t(1u<<(pot+1)));
 }
 
 // One page row in musical units (row 0..5). name/value/note hold at least 16
@@ -646,6 +649,7 @@ void SimpleSequencer::extInText(uint8_t row,char* name,char* value,char* note) c
     case 4:strcpy(name,"IN LVL");
       if(!v[4])strcpy(value,"MUTE");
       else{const float db=extin::LevelDb(v[4]);char t[16];tenths(t,fabsf(db),"dB");snprintf(value,16,"%c%s",db<0?'-':'+',t);}
+      strcpy(note,extInHpf?"HPF 90Hz ON":"K5: 90Hz HPF");
       break;
     case 5:strcpy(name,"SC HPF");
       if(!v[5]){strcpy(value,"AUTO");strcpy(note,"3x the kick note");}
@@ -669,8 +673,9 @@ void SimpleSequencer::drawExtInView(Adafruit_SH1106G& d,bool focus){
       const uint8_t y=8+i*8;
       d.setCursor(0,y);d.print(i+1);d.print(' ');d.print(name);
       d.setCursor(62,y);d.print(value);
+      if(i==4&&extInHpf){d.setCursor(104,y);d.print("HP90");}
     }
-    d.setCursor(0,57);d.print("PRESS K1:DUCK K6:BYP");
+    d.setCursor(0,57);d.print("K1:DUCK K5:HPF K6:BYP");
   }else{
     uint8_t row=lastTouchedPot>=0&&lastTouchedPot<6?uint8_t(lastTouchedPot):0;
     extInText(row,name,value,note);
@@ -1675,8 +1680,9 @@ void SimpleSequencer::readEncoders(){
 // --- POT BUTTON PRESS HANDLER: Context-dependent actions -------
 void SimpleSequencer::onPotButtonPress(uint8_t pot){
   if (kickCCPage() || kickFxPage() || kickMixPage()) return; // Debounced edges handled by the kick components.
-  if (extInPage()){ // K1 press: the compressor on/off. K6 press: the bypass. The others: none.
+  if (extInPage()){ // K1 press: the compressor on/off. K5: the input's high-pass. K6: the bypass.
     if(pot==0){extInOn=!extInOn;lastTouchedPot=0;lastPotTouchMs=millis();queueExtInCC(1u);}
+    if(pot==4){extInHpf=!extInHpf;lastTouchedPot=4;lastPotTouchMs=millis();queueExtInCC(EXTIN_HPF);}
     if(pot==5){extInBypass=!extInBypass;lastTouchedPot=5;lastPotTouchMs=millis();queueExtInCC(EXTIN_ROUTE);}
     return;
   }
@@ -2475,7 +2481,7 @@ void SimpleSequencer::saveState() {
   for (uint8_t i = 0; i < 5; i++) data.savedExtInValue[i] = extInValue[i];
   data.savedExtInSpare[0] = extInValue[5]; // SC HPF (0 = AUTO)
   data.savedExtInSpare[1] = extInBypass ? 1 : 0;
-  data.savedExtInSpare[2] = 0;
+  data.savedExtInSpare[2] = extInHpf ? 1 : 0;
   data.savedKickPitch=kickPerformance.parameterValue(KickPerformance::PITCH);
   data.savedKickFx=kickPerformance.fxState();
   data.savedBpm = bpm;
@@ -2675,6 +2681,7 @@ void SimpleSequencer::loadState() {
         extInValue[i]=isV28&&data.savedExtInValue[i]<=127?data.savedExtInValue[i]:defaults[i];
       extInValue[5]=isV28&&data.savedExtInSpare[0]<=127?data.savedExtInSpare[0]:extin::DEFAULT_SC_HPF;
       extInBypass=isV28&&data.savedExtInSpare[1]==1;
+      extInHpf=isV28&&data.savedExtInSpare[2]==1;
       if(extInMode)audioMachine[EXTIN_ROW]=AM_NONE; // EXT IN is channel 7's audio stop
     }
     Serial.println("State loaded from EEPROM (v10).");

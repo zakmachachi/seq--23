@@ -200,9 +200,9 @@ kick is finished first (its FX, bus compressor and KICK GAIN), then the
 compressor mixes the input in, and nothing follows it:
 
 ```
-inputs 1 + 2 -> stutter (pad 5) -> gate -> clocked PUMP -> sidechain compressor --+
-                                                           ^ key, SC HPF          |
-kick -> FX -> bus compressor -> trim -> KICK GAIN --------------------------------+-> outputs
+inputs 1 + 2 -> 90 Hz high-pass (K5 press) -> stutter (pad 5) -> gate -> clocked PUMP -> sidechain compressor --+
+                                                                                         ^ key, SC HPF          |
+kick -> FX -> bus compressor -> trim -> KICK GAIN ---------------------------------------------------------------+-> outputs
 ```
 
 There is no output limiter (it turned the whole mix, input included, down
@@ -220,16 +220,13 @@ run together (at the former 5 ms a sweep was audibly stepped, 39 dB below the
 bank's own sound; now 54 dB). A held BPF pad and the BPF LFO still move the
 centre in 5 ms.
 
-The bank's tuning work is the same in every block it is heard: one band is
-tuned per block, the three in turn, whether its centre is moving or not, and
-with BPF MIX at 0 (or no layer on) the bank is not tuned at all. It first
-re-tuned every moving band once a millisecond, heard or not, and work done in
-bursts at an audible rate reaches this board's analogue output as noise:
-turning the knob was noisy even with BPF MIX at 0, although no output sample
-changed. Then it tuned moving bands only, so the work began with the first
-touch of the knob and ended when the centre arrived; on the bench that first
-touch was still heard as a small noise while the BPF LFO, which never stops
-moving, was clean (not yet heard on the board with the work constant).
+The bank tunes at most one band per block, the three in turn; a settled band
+is not tuned, and with BPF MIX at 0 (or no layer on) the bank is not tuned at
+all. It first re-tuned every moving band once a millisecond, heard or not,
+then every moving band in every block. Extra work makes a block finish later,
+and a block that finished after the output converter had started on it was
+played with a stale sample (see Output handover): on the bench, turning the
+knob was noisy, and the first touch still was after the work had been spread.
 
 The bank's level also moves without a corner in the waveform now: BPF MIX
 takes about 10 ms (it took under 1 ms), and the level trim for the number of
@@ -237,7 +234,7 @@ layers fades with the layers (it stepped by 1 to 2 dB). Taking BPF MIX to 0,
 or pad 13 taking the bank over and giving it back, was a corner at -60 to
 -68 dBFS in the middle of a ringing kick and is -73 dBFS or lower.
 `test/daisy_kick_low_end/bpf_glide.cpp` checks the glide, the silent bank,
-the constant work and the corners.
+the one band per block and the corners.
 
 KICK GAIN changes the kick only. The input's volume is IN LEVEL.
 
@@ -253,6 +250,16 @@ SEQ-23 sends its controls on the Kick Seed's MIDI channel (`ExtInProtocol.h`):
 | 16 | IN LEVEL, the input's volume | 0 muted, 100 = 0 dB, 127 = +10.8 dB |
 | 17 | SC HPF, the high-pass the detector hears the kick through | 0 AUTO, 1 = 40 Hz .. 127 = 2 kHz |
 | 18 | ROUTE, what stands between the inputs and the mix | 0..31 idle, 32..95 in use, 96..127 bypass |
+| 19 | HPF, the input's own high-pass: 90 Hz, 48 dB/octave | 0..63 off, 64..127 on |
+
+HPF (K5 press on SEQ-23's EXT IN page) takes the low end off the input before
+anything else sees it: 3 dB down at 90 Hz, 48 dB down at 45 Hz, flat from
+180 Hz up (an 8th-order Butterworth). It is first in the chain, so pad 5's
+stutter, the PUMP, the compressor and the bypass all get the input without
+its bass. Off, it is not in the path and none of it runs: the input goes on
+sample for sample. Switching fades over 10 ms. It is not the SC HPF, which
+is on the kick as the compressor's detector hears it and never on the audio.
+`test/ext_in/highpass.cpp` checks all of this in the firmware's callback.
 
 ROUTE:
 
@@ -265,8 +272,9 @@ ROUTE:
   again on the next loud moment, which at the bench sounded like the input
   jumping in level and distorting once the kick was taken away.
 - **bypass** (K6 press on SEQ-23's EXT IN page) sends the two inputs to the
-  mix as they are, sample for sample: no gate, no PUMP, no compressor, no
-  IN LEVEL, and the compressor is not run at all. It fades in and out over
+  mix as they are, sample for sample (after the 90 Hz high-pass, if that is
+  switched on): no gate, no PUMP, no compressor, no IN LEVEL, and the
+  compressor is not run at all. It fades in and out over
   5 ms. If something on the input is still wrong in bypass, it is not this
   stage.
 
@@ -283,7 +291,8 @@ per block now varies by about 1 cycle from block to block, on the compressor
 path (2725 cycles) and in bypass (2452) alike; it was 46 and 10. Whether the
 board is quieter for it has not been heard yet.
 
-Nothing on this path is oversampled, filtered or delayed. From input to mix
+Nothing on this path is oversampled or delayed, and nothing is filtered
+unless the 90 Hz high-pass is switched on. From input to mix
 it is a sum of the two inputs, the gate's gain (idle only), the PUMP's gain,
 the compressor's gain, and the addition to the kick. The 4x oversampling is
 inside the kick's distortion only, which the input never enters (unless EXT
@@ -292,9 +301,10 @@ KICK is on, which sends the input through the kick's chain instead).
 At boot the compressor is off and the input passes at unity, bit for bit. On
 SEQ-23, channel 7 becomes its page: MENU 4, K1 press takes channel 7 from NONE
 to EXT IN (it then sends no MIDI). MENU 1 shows the knobs: K1 DEPTH (press:
-on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL, K6 SC HPF (fully left:
-AUTO; press: bypass). Leaving the mode switches the compressor off, puts the
-input back at unity and the route back to idle.
+on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL (press: the input's
+90 Hz high-pass), K6 SC HPF (fully left: AUTO; press: bypass). Leaving the
+mode switches the compressor and the high-pass off, puts the input back at
+unity and the route back to idle.
 
 The detector takes the finished kick (after its own bus compressor and KICK
 GAIN, so a louder kick ducks more). It is built so that the hit ducks the
@@ -379,6 +389,56 @@ the DMA: as the firmware was, a block of 34 % of the slot has one stale word in
 every block when the DMA starts a quarter in; with the handover none, wherever
 the DMA starts and for blocks up to the whole slot. Not yet heard on the board.
 
+**Overload guard.** When blocks keep running past 93 % of their slot the
+firmware drops the distortion for 2 s, so the main loop still gets time for
+MIDI. The line was 80 %, from when a block had to be done before the converter
+started on it; with the handover it has the whole slot.
+
+On 18 Dec 2026 Tube and RAT dropped out with the BPF bank on: on for a moment,
+gone, back, while Mackie played. This guard is the only thing on the board
+that silences the distortion, and that is its pattern, so it is the likely
+cause. It was not measured on the board.
+
+### Fast memory
+
+The firmware's own code, the maths library and the audio interrupt's path
+through libDaisy run from the ITCM, and their constant tables are read from
+the DTCM: the two RAMs wired straight to the processor core (64 KB and
+128 KB, no wait states, no cache). libDaisy's linker script leaves the ITCM
+empty; `kick_flash.lds` is that script with two sections added. The code is
+still stored in flash. `KickLoadFastMemory()` copies it across at start-up,
+before any static constructor, from `.preinit_array`.
+
+Why. The processor reads flash through a 16 KB instruction cache with two
+entries per address slot. On an emulated Cortex-M7, one 2-sample block with a
+kick playing, a distortion at full and the BPF bank on:
+
+| | Mackie | Tube | RAT |
+|---|---|---|---|
+| instructions per block, share of the block's time at 400 MHz | 45 % | 47 % | 46 % |
+| code touched per block | 11.5 KB | 11.8 KB | 11.6 KB |
+| lines that collide in a model of that cache, per block | 76 | 162 | 98 |
+
+By instruction count nothing comes near the guard's old 80 % line, with every
+effect on and at any input level, and the three models are within 3 % of each
+other. But 12 KB of scattered code does not fit a 16 KB two-way cache without
+collisions, a line that collides is read from flash again in every block
+(tens of cycles each), and which lines collide depends on where the linker
+happened to put things. The collision counts above are for the emulator
+build's layout, not the firmware's; they show the size of the effect and
+that it can differ between models by a factor of two, not which model loses
+on the board. The main loop (OLED, MIDI) evicts more between blocks. An older
+bench reading fits: the block a kick starts in ran about 56 % of a slot longer
+than an ordinary one at 480 MHz, three times what its extra instructions
+account for.
+
+Code in the ITCM does not go through the cache at all. Size: 53 KB of the
+64 KB. Checked off the board by booting the real image in an emulator with
+only flash loaded (`test/fast_memory/boot_check.py`): it reaches `main()`,
+the two RAMs then hold what flash holds byte for byte, and the real audio
+callback runs from the ITCM with a kick playing. Not checked: the timing on
+the board, which no emulator here models.
+
 To measure the Seed's time on the board, `make OPT="-O2 -DKICK_CPU_PROFILE=1"`
 builds a bench firmware that prints, on USB serial once a second, cycle counts
 per stage, how many audio blocks started late or finished past their deadline,
@@ -437,6 +497,9 @@ DAISYSP_DIR = /path/to/DaisyExamples/DaisySP
 ```
 
 Then, from the `seq--23` directory, run `make -C daisy-kick`.
+
+The link uses `kick_flash.lds` in this folder, not libDaisy's own script (see
+Fast memory above).
 
 ## Upload over USB
 

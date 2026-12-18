@@ -14,6 +14,7 @@
 #include "../include/RatDistortion.h"
 #include "effects/HeldFxEngine.h"
 #include "effects/ExtStutter.h"
+#include "effects/ExtInputHighPass.h"
 #include "effects/KickBpfLfo.h"
 #include "../include/SoftSynthProtocol.h"
 #include "../include/ExtInProtocol.h"
@@ -31,6 +32,39 @@ static MidiRxQueue midi_rx;
 static volatile uint32_t midi_uart_errors = 0;
 static volatile uint32_t audio_max_cycles = 0, audio_overruns = 0;
 #if defined(__arm__)
+/* Fast memory (kick_flash.lds). The firmware's code is linked to run from
+ * the ITCM and its constant tables to be read from the DTCM, the two RAMs
+ * wired straight to the processor core. This copies both out of flash. It
+ * runs from flash itself, as the first thing after the C start-up's own
+ * copy of .data: .preinit_array is called before any static constructor,
+ * and the constructors in this file are already ITCM code.
+ *
+ * Why: one 2-sample block of audio touches about 12 KB of code, and the
+ * processor reads flash through a 16 KB cache, two entries per address
+ * slot. Code that collides there is fetched from flash again in every
+ * block, at tens of cycles a line, and which code collides changes with
+ * every build. Nothing run from the ITCM goes through that cache. */
+extern "C" {
+extern uint32_t _sfast_text, _efast_text, _sifast_text;
+extern uint32_t _sfast_rodata, _efast_rodata, _sifast_rodata;
+}
+__attribute__((section(".boot_text"), noinline, used))
+static void KickLoadFastMemory()
+{
+    // Both are on from reset on this chip; said here so it does not rest
+    // on that.
+    SCB->ITCMCR |= SCB_ITCMCR_EN_Msk;
+    SCB->DTCMCR |= SCB_DTCMCR_EN_Msk;
+    __DSB(); __ISB();
+    volatile uint32_t* to = &_sfast_text;
+    for(const uint32_t* from = &_sifast_text; to != &_efast_text;) *to++ = *from++;
+    to = &_sfast_rodata;
+    for(const uint32_t* from = &_sifast_rodata; to != &_efast_rodata;) *to++ = *from++;
+    __DSB(); __ISB();
+}
+__attribute__((section(".preinit_array"), used))
+static void (*const kick_load_fast_memory)() = KickLoadFastMemory;
+
 // The audio interface's two DMA streams (libDaisy gives SAI1 streams 0 and
 // 1 of DMA1); the one whose direction is memory to peripheral is the output.
 static inline DMA_Stream_TypeDef* SaiTxStream()
@@ -281,6 +315,10 @@ static InputGate external_input_gate;
 static volatile uint8_t ext_in_route = 0;
 static float ext_bypass_mix = 0.0f;
 static bool ext_was_bypassed = false;
+// extin::HPF: 90 Hz, 48 dB/octave, first in the input's chain. Off, it is
+// not in the path (effects/ExtInputHighPass.h).
+static volatile bool ext_in_hpf_on = false;
+static ExtInputHighPass ext_input_highpass;
 /* Pad 5: quarter-note beat repeat on the audio input (effects/ExtStutter.h).
  * Its one beat of memory is 240 KB, more than the main RAM has left, and the
  * SDRAM is an outside bus written on every sample. It sits in the second
@@ -4723,20 +4761,20 @@ struct MacroBpfReturnBank
     /* Called once a block. Each centre glides to its target: in 5 ms for a
      * pad or the LFO, slower while the knob is moving (see BPF_KNOB_GLIDE_A).
      *
-     * The work is the same in every block the bank is heard: one band is
-     * tuned per block, the three in turn, whether its centre is moving or
-     * not, and its coefficients move to the new values over the three
-     * blocks until its next turn. A bank that is adding nothing is not
-     * tuned at all.
+     * At most one band is tuned per block, the three in turn, and its
+     * coefficients move to the new values over the three blocks until its
+     * next turn. A settled band is not tuned, and a bank that is adding
+     * nothing is not tuned at all.
      *
-     * Work in bursts at an audible rate reaches this board's analogue
-     * output as noise (which is why the audio blocks are 2 samples long).
      * The bank first re-tuned all moving bands together once a millisecond,
-     * heard or not: turning the BPF knob was noisy even with BPF MIX at 0.
-     * Then it tuned every moving band in every block and a settled one not
-     * at all: even while a centre moved, but the work started with the
-     * first touch of the knob and stopped when the centre arrived, where
-     * the BPF LFO, which never stops, was clean. */
+     * heard or not, then every moving band in every block (three bands'
+     * worth when a pad moved all three). Extra work in a block makes it
+     * finish later, and a block that finished after the output converter
+     * had started on it was played with a stale sample (output_handover.h):
+     * that was the noise of turning the knob. The handover removes that;
+     * this keeps the extra work to a third of what it was. (For a day it
+     * tuned one band in every block, settled or not, to make the work
+     * constant: 2 % of the processor for nothing once the handover was in.) */
     void Update(unsigned samples = 8)
     {
         for(int i = 0; i < 3; ++i)
@@ -4755,6 +4793,7 @@ struct MacroBpfReturnBank
         turn = (turn + 1u) % 3u;
         const unsigned span = 3u * samples;   // until this band's next turn
         const float target = macro_bpf_target_hz[i];
+        if(current_hz[i] == target && configured_hz[i] == target) return;
         if(current_hz[i] != target)
         {
             // 1 - exp(-x) for x = time since the last turn / glide time, as
@@ -7642,6 +7681,7 @@ static bool HandleSixMacroCC(
         case extin::LEVEL: ext_sidechain.level=value?powf(10.f,extin::LevelDb(value)*.05f):0.f; return true;
         case extin::SC_HPF: ext_sidechain.hpf_hz=extin::ScHpfHz(value); return true;
         case extin::ROUTE: ext_in_route=uint8_t(extin::Route(value)); return true;
+        case extin::HPF: ext_in_hpf_on=value>=64; return true;
         case 90: fx_bar_reset_mask=(fx_bar_reset_mask&~127u)|(value&127); return true;
         case 91: fx_bar_reset_mask=(fx_bar_reset_mask&127u)|((value&7u)<<7); return true;
         case 93: external_pitch_ratio=powf(2.f,(int(value)-64)/(value<64?64.f:63.f)); return true;
@@ -8860,9 +8900,13 @@ static void AudioCallback(
                        + in[EXTERNAL_INPUT_CHANNEL_2][i] * EXTERNAL_INPUT_2_GAIN;
 #endif
         if(!std::isfinite(external)) external = 0.0f;
-        // Pad 5's beat repeat comes first, so it is heard on every route,
-        // the bypass included, and the kick ducks the loop like the input.
-        // Not held, it returns the sample it was given.
+        // The input's 90 Hz high-pass, when it is switched on: first in the
+        // chain, so everything after it (the bypass included) gets the
+        // input without its low end. Off, it returns the sample it was given.
+        external = ext_input_highpass.Process(external, ext_in_hpf_on);
+        // Then pad 5's beat repeat, also heard on every route, the bypass
+        // included; the kick ducks the loop like the input. Not held, it
+        // returns the sample it was given.
         external = ext_stutter.Process(external, ext_stutter_held,
                                        perf_quarter_note_ms);
         // The inputs as they arrived: what the bypass sends to the mix.
@@ -9233,9 +9277,17 @@ static void AudioCallback(
 #endif
     // Leaky count of near-deadline blocks: 8 net slow blocks shed the
     // character stage for 2 s. This timing excludes libDaisy's own DMA and
-    // conversion work around the callback, hence 80% rather than 100%.
+    // conversion work around the callback, hence less than 100%.
+    //
+    // It was 80%, from when a block had to be finished before the output
+    // converter started on it; with the output handover a block has its
+    // whole slot. At 80% this guard is the likely cause of Tube and RAT
+    // dropping out with the BPF bank on (on for a moment, gone for 2 s,
+    // over and over, Mackie unaffected; heard 18 Dec 2026): nothing else on
+    // the board silences the distortion. The block times were not measured
+    // on the board; see "Fast memory" in README.md for what was.
     static unsigned near_deadline_blocks = 0;
-    if(raw_elapsed > raw_budget / 100u * (KICK_CPU_PROFILE ? 97u : 80u))
+    if(raw_elapsed > raw_budget / 100u * (KICK_CPU_PROFILE ? 97u : 93u))
     {
         if(++near_deadline_blocks >= 8u)
         {
@@ -9734,6 +9786,7 @@ static void ResetAudioDspState()
     ResetEuroOutputs();
     external_input_gate.Reset();
     ext_stutter.Reset(ext_stutter_ring);
+    ext_input_highpass.Reset(SAMPLE_RATE, extin::HPF_HZ); ext_in_hpf_on = false;
     ext_in_route = 0; ext_bypass_mix = 0.0f; ext_was_bypassed = false;
     ext_sidechain.Reset();
     ext_sidechain_key = 0.0f;

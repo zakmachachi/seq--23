@@ -10,6 +10,10 @@ CPP_SOURCES = midi_oled_monitor.cpp
 LIBDAISY_DIR ?= ../libDaisy
 DAISYSP_DIR ?= ../DaisySP
 
+# libDaisy's flash linker script plus the fast-memory sections: the kick's
+# code runs from the RAM wired to the processor core (see kick_flash.lds).
+LDSCRIPT = kick_flash.lds
+
 # Core location, and generic Makefile.
 SYSTEM_FILES_DIR = $(LIBDAISY_DIR)/core
 include $(SYSTEM_FILES_DIR)/Makefile

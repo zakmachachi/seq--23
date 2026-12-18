@@ -10,7 +10,8 @@
 // a fixed distance above the note the kick is playing.
 //
 // SEQ-23 sends these on the Kick Seed's MIDI channel from channel 7's EXT IN
-// mode. At power-on the compressor is off and the input passes at unity.
+// mode. At power-on the compressor is off, the input's high-pass is off and
+// the input passes at unity.
 #include <math.h>
 #include <stdint.h>
 
@@ -25,7 +26,13 @@ enum : uint8_t {
     LEVEL   = 16,  // input volume: 0 = muted, 100 = 0 dB, 127 = +10.8 dB
     SC_HPF  = 17,  // the detector's high-pass: 0 = AUTO, 1 = 40 Hz .. 127 = 2 kHz
     ROUTE   = 18,  // 0..31 idle, 32..95 in use, 96..127 bypass (see below)
+    HPF     = 19,  // 0..63 off, 64..127 on: the input's own high-pass (see below)
 };
+
+// HPF: a 90 Hz, 48 dB per octave high-pass on the audio input, the first
+// thing in its chain (before pad 5's stutter, the PUMP and the compressor),
+// so it is heard on every route. Off, it is not in the path and does not run.
+constexpr float HPF_HZ = 90.0f;
 
 // ROUTE: what stands between the inputs and the mix.
 //   idle    (the Seed's power-on state, and SEQ-23 outside EXT IN) the input
