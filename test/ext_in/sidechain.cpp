@@ -23,6 +23,13 @@
 //      lowest, where the sub is heard in full, the steady kick stops
 //      counting and the input is not held down either.
 //   8. The gain does not ripple at the kick's pitch while a long kick rings.
+//   9. ROUTE in use (SEQ-23 with channel 7 in EXT IN): no input gate. A
+//      source at -50 dBFS, which the gate keeps out when the route is idle,
+//      passes at unity, and so does one that drops from loud to quiet.
+//  10. ROUTE bypass: the input reaches the output sample for sample, whatever
+//      the compressor and IN LEVEL are set to, the compressor is not run,
+//      and the kick is the same. Switching the bypass in and out does not
+//      click.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -46,9 +53,12 @@ static void CC(uint8_t key, int v){ Midi(0xb0 | MIDI_CHANNEL_KICK, key, v); }
 struct Setup { int on = 0, depth = extin::DEFAULT_DEPTH, ratio = extin::DEFAULT_RATIO, attack = extin::DEFAULT_ATTACK,
                release = extin::DEFAULT_RELEASE, level = extin::DEFAULT_LEVEL; bool send = true;
                int hpf = extin::DEFAULT_SC_HPF, note = 36;
+               int route = -1;                   // extin::ROUTE, sent only when set
+               long bypass_from = -1, bypass_until = -1; // samples: ROUTE switched mid-session
+               long quiet_from = -1;             // sample from which the tone is 30 dB down
                int decay = -1, mackie = -1;      // sent only when set (the long-kick check)
                int gain = 64; };                 // KICK GAIN (the last check)
-struct Render { std::vector<float> out, kick, gain; float hpf_hz = 0; };
+struct Render { std::vector<float> out, kick, gain, in; float hpf_hz = 0; };
 static const size_t PERIOD = 19200;            // a kick every 400 ms
 static const size_t HIT = PERIOD * 12;         // the strike at 4.8 s
 
@@ -67,6 +77,7 @@ static Render Session(const Setup& s, double tone, bool kicks = true)
         CC(extin::ATTACK, s.attack); CC(extin::RELEASE, s.release); CC(extin::LEVEL, s.level);
         CC(extin::SC_HPF, s.hpf);
     }
+    if(s.route >= 0) CC(extin::ROUTE, s.route);
     Render r;
     float input[2], silence[2] = {0, 0}, l[2], rr[2];
     const float* in[2] = {input, silence}; float* out[2] = {l, rr};
@@ -74,11 +85,14 @@ static Render Session(const Setup& s, double tone, bool kicks = true)
     {
         if(kicks && n % PERIOD == 0) Midi(0x90 | MIDI_CHANNEL_KICK, s.note, 110);
         if(kicks && n % PERIOD == PERIOD / 2) Midi(0x80 | MIDI_CHANNEL_KICK, s.note, 0);
-        input[0] = float(tone * sin(2 * 3.14159265358979 * 997 * double(g_samples) / 48000.0));
+        if(long(n) == s.bypass_from) CC(extin::ROUTE, extin::ROUTE_BYPASS);
+        if(long(n) == s.bypass_until) CC(extin::ROUTE, extin::ROUTE_IN_USE);
+        const double amplitude = s.quiet_from >= 0 && long(n) >= s.quiet_from ? tone * 0.0316227766 : tone;
+        input[0] = float(amplitude * sin(2 * 3.14159265358979 * 997 * double(g_samples) / 48000.0));
         // one sample at a time, to read the kick ahead of the mix every sample
         const float* in1[2] = {input, silence};
         hw.callback(in1, out, 1);
-        r.out.push_back(l[0]); r.kick.push_back(ext_sidechain_key); r.gain.push_back(ext_sidechain.gain);
+        r.out.push_back(l[0]); r.kick.push_back(ext_sidechain_key); r.gain.push_back(ext_sidechain.gain); r.in.push_back(input[0]);
         ++g_samples; daisy::System::now_ms = uint32_t(g_samples * 1000ull / 48000ull);
     }
     r.hpf_hz = ext_sidechain.HpfHz();
@@ -257,6 +271,59 @@ int main()
             }
         const bool ok = worst < 0.1;
         printf("%s  while a long kick rings the input's gain never dips back by more than %.3f dB (6 cases)\n", ok ? "PASS" : "FAIL", worst);
+        fail |= !ok;
+    }
+    // 9. in use: no input gate
+    {
+        const double quiet = 0.00316227766;   // -50 dBFS
+        Setup idle = off, used = off; used.route = extin::ROUTE_IN_USE;
+        const double gated = Tone(Session(idle, quiet, false).out, HIT, HIT + PERIOD);
+        const Render u = Session(used, quiet, false);
+        const double passed = Db(Tone(u.out, HIT, HIT + PERIOD), Tone(u.in, HIT, HIT + PERIOD));
+        size_t differ = 0; for(size_t n = 4800; n < u.out.size(); ++n) if(u.out[n] != u.in[n]) ++differ;
+        // loud for 2 s, then 30 dB down (-50 dBFS): read 2 s after the drop
+        Setup drop_idle = off, drop_used = used; drop_idle.quiet_from = drop_used.quiet_from = 96000;
+        const Render di = Session(drop_idle, 0.1, false), du = Session(drop_used, 0.1, false);
+        const double chopped = Db(Tone(di.out, 192000, 211200), Tone(di.in, 192000, 211200));
+        const double kept = Db(Tone(du.out, 192000, 211200), Tone(du.in, 192000, 211200));
+        const bool ok = gated == 0.0 && fabs(passed) < 0.001 && differ == 0 && chopped < -60 && fabs(kept) < 0.001;
+        printf("%s  a source at -50 dBFS: route idle, the gate keeps it out (level %.6f); in use it passes at %.4f dB, sample for sample after 100 ms (%zu differ). After a drop from -20 to -50 dBFS: idle %.1f dB, in use %.4f dB\n",
+               ok ? "PASS" : "FAIL", gated, passed, differ, chopped, kept);
+        fail |= !ok;
+    }
+    // 10. bypass
+    {
+        Setup hard = on; hard.depth = 127; hard.ratio = 127; hard.attack = 0; hard.release = 127; hard.level = 30;
+        hard.route = extin::ROUTE_BYPASS;
+        size_t differ = 0;
+        for(double tone : {0.5, 0.001})
+        {
+            const Render r = Session(hard, tone, false);
+            for(size_t n = 4800; n < r.out.size(); ++n) if(r.out[n] != r.in[n]) ++differ;
+        }
+        const Render clean = Session(never, 0), with_kick = Session(hard, 0.3);
+        float gmin = 1e9f, gmax = -1e9f;
+        for(size_t n = 4800; n < with_kick.gain.size(); ++n){ gmin = fminf(gmin, with_kick.gain[n]); gmax = fmaxf(gmax, with_kick.gain[n]); }
+        // with the kick: the mix minus the kick alone is the input (to rounding)
+        double worst = 0;
+        for(size_t n = 4800; n < clean.out.size(); ++n)
+            worst = fmax(worst, fabs(double(with_kick.out[n]) - double(clean.out[n]) - double(with_kick.in[n])));
+        bool ok = differ == 0 && Differ(clean.kick, with_kick.kick) == 0 && gmin == gmax && worst < 1e-6;
+        printf("%s  bypass, compressor at its hardest and IN LEVEL at -28 dB: with no kick the output is the input sample for sample (%zu differ, loud and quiet); with kicks the kick is untouched (%zu samples differ), the compressor does not run (its gain stays where it was, %.4f) and mix minus kick is the input to %.1e\n",
+               ok ? "PASS" : "FAIL", differ, Differ(clean.kick, with_kick.kick), gmin, worst);
+        fail |= !ok;
+        // in and out of the bypass with IN LEVEL at -12 dB: no step beyond the tone's own slope
+        Setup sw = off; sw.level = 70; sw.route = extin::ROUTE_IN_USE; sw.bypass_from = 96000; sw.bypass_until = 144000;
+        const Render s = Session(sw, 0.3, false);
+        double step = 0;
+        for(size_t n = 95000; n < 150000; ++n) step = fmax(step, fabs(double(s.out[n]) - double(s.out[n - 1])));
+        const double slope = 0.3 * 2 * 3.14159265358979 * 997 / 48000.0;
+        const double before = Db(Tone(s.out, 86400, 96000), Tone(s.in, 86400, 96000)),
+                     during = Db(Tone(s.out, 110400, 139200), Tone(s.in, 110400, 139200)),
+                     after = Db(Tone(s.out, 158400, 168000), Tone(s.in, 158400, 168000));
+        ok = step < slope * 1.02 && fabs(before + 12) < 0.05 && fabs(during) < 0.001 && fabs(after + 12) < 0.05;
+        printf("%s  switching the bypass in and out (IN LEVEL -12 dB): the input is at %.2f dB, then %.4f dB, then %.2f dB; largest step between two samples %.5f (the tone's own slope: %.5f)\n",
+               ok ? "PASS" : "FAIL", before, during, after, step, slope);
         fail |= !ok;
     }
     return fail;

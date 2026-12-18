@@ -306,10 +306,12 @@ class SimpleSequencer {
     // compressor's knobs. K1 press on MENU 4 enters it, the first stop of
     // channel 7's audio cycle (NONE -> EXT IN -> ACID -> HOOVER -> SCREECH).
     static const uint8_t EXTIN_ROW = 6;
-    static const uint8_t EXTIN_ALL = 0x7F;   // every CC, ENABLE first
-    static const uint8_t EXTIN_OFF = 0x21;   // ENABLE and LEVEL
+    static const uint8_t EXTIN_ALL = 0xFF;   // every CC, ENABLE first
+    static const uint8_t EXTIN_OFF = 0xA1;   // ENABLE, LEVEL and ROUTE
+    static const uint8_t EXTIN_ROUTE = 0x80; // ROUTE alone
     volatile bool extInMode = false;
     bool extInOn = true;                     // K1 press: the compressor itself
+    bool extInBypass = false;                // K6 press: the inputs straight to the mix
     // CC12..17: DEPTH, RATIO, ATTACK, RELEASE, LEVEL, SC HPF.
     uint8_t extInValue[6] = {extin::DEFAULT_DEPTH, extin::DEFAULT_RATIO, extin::DEFAULT_ATTACK,
                              extin::DEFAULT_RELEASE, extin::DEFAULT_LEVEL, extin::DEFAULT_SC_HPF};
@@ -719,7 +721,8 @@ class SimpleSequencer {
       // Mode 1 = channel 7 is EXT IN (the same byte as v27's mode); then the
       // compressor's on/off and CC12..16 as extInValue[0..4]. The first
       // spare byte is SC HPF (CC17, extInValue[5]); it was always written
-      // as 0, which is AUTO, so older v28 images load with AUTO.
+      // as 0, which is AUTO, so older v28 images load with AUTO. The second
+      // is the bypass (K6 press): 1 = bypassed.
       uint8_t savedExtInMode;
       uint8_t savedExtInOn;
       uint8_t savedExtInValue[5];

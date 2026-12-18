@@ -24,7 +24,19 @@ enum : uint8_t {
     RELEASE = 15,  // 0 = 20 ms .. 127 = 1 s
     LEVEL   = 16,  // input volume: 0 = muted, 100 = 0 dB, 127 = +10.8 dB
     SC_HPF  = 17,  // the detector's high-pass: 0 = AUTO, 1 = 40 Hz .. 127 = 2 kHz
+    ROUTE   = 18,  // 0..31 idle, 32..95 in use, 96..127 bypass (see below)
 };
+
+// ROUTE: what stands between the inputs and the mix.
+//   idle    (the Seed's power-on state, and SEQ-23 outside EXT IN) the input
+//           gate is in the path: it keeps the pickup of an unplugged socket
+//           out, and shuts on anything quieter than -46 dBFS.
+//   in use  (SEQ-23 with channel 7 in EXT IN) no gate: a source plays at any
+//           level. Then the PUMP, the compressor and IN LEVEL.
+//   bypass  the two inputs go to the mix as they are, sample for sample: no
+//           gate, no PUMP, no compressor, no IN LEVEL, and none of them runs.
+constexpr uint8_t ROUTE_IDLE = 0, ROUTE_IN_USE = 64, ROUTE_BYPASS = 127;
+inline int Route(int v) { return v < 32 ? 0 : (v < 96 ? 1 : 2); }
 
 constexpr uint8_t DEFAULT_DEPTH   = 64;   // -24 dBFS
 constexpr uint8_t DEFAULT_RATIO   = 48;   // 4:1

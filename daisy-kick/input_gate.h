@@ -15,20 +15,24 @@ struct InputGate {
     uint32_t hold=0;
     bool open=false;
     void Reset(){*this=InputGate();}
-    float Process(float input){
+    // keep_open: the input is in use (extin::ROUTE): the gate opens and stays
+    // open whatever the level, so a quiet source is not chopped.
+    float Process(float input, bool keep_open=false){
         constexpr float kOpen=.015848932f;    // -36 dBFS average rectified
         constexpr float kClose=.0050118723f;  // -46 dBFS
         constexpr uint32_t kHoldSamples=12000; // 250 ms
         level+=(std::fabs(input)-level)*.0020811719f; // 10 ms
-        if(level>kOpen)open=true;
+        if(level>kOpen||keep_open)open=true;
         if(open){
-            if(level>kClose)hold=kHoldSamples;
+            if(level>kClose||keep_open)hold=kHoldSamples;
             else if(hold)--hold;
             else open=false;
         }
         // 1 ms attack, 50 ms release; settles to exact zero when closed.
         gain+=((open?1.f:0.f)-gain)*(open?.02061492f:.00041658f);
         if(!open && gain<1e-6f)gain=0;
+        // Exact unity once open (the smoothing alone stalls 1.4e-6 short).
+        if(open && gain>.99999f)gain=1;
         return input*gain;
     }
 };

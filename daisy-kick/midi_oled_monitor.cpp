@@ -265,6 +265,11 @@ static constexpr float PI =
 #endif
 static constexpr float EXTERNAL_INPUT_1_GAIN = 1.00f;
 static InputGate external_input_gate;
+// extin::ROUTE: 0 idle (gated), 1 in use (no gate), 2 bypass (the inputs go
+// straight to the mix). The bypass is faded in and out over 5 ms.
+static volatile uint8_t ext_in_route = 0;
+static float ext_bypass_mix = 0.0f;
+static bool ext_was_bypassed = false;
 // Input 2 is summed with input 1 to mono, each at unity, ahead of the input
 // gate: a source on either socket is heard, and one on input 1 alone is at
 // the level it always was. (Input 2 used to be muted because its socket
@@ -7599,6 +7604,7 @@ static bool HandleSixMacroCC(
         case extin::RELEASE: ext_sidechain.SetReleaseMs(extin::ReleaseMs(value)); return true;
         case extin::LEVEL: ext_sidechain.level=value?powf(10.f,extin::LevelDb(value)*.05f):0.f; return true;
         case extin::SC_HPF: ext_sidechain.hpf_hz=extin::ScHpfHz(value); return true;
+        case extin::ROUTE: ext_in_route=uint8_t(extin::Route(value)); return true;
         case 90: fx_bar_reset_mask=(fx_bar_reset_mask&~127u)|(value&127); return true;
         case 91: fx_bar_reset_mask=(fx_bar_reset_mask&127u)|((value&7u)<<7); return true;
         case 93: external_pitch_ratio=powf(2.f,(int(value)-64)/(value<64?64.f:63.f)); return true;
@@ -8794,10 +8800,31 @@ static void AudioCallback(
                        + in[EXTERNAL_INPUT_CHANNEL_2][i] * EXTERNAL_INPUT_2_GAIN;
 #endif
         if(!std::isfinite(external)) external = 0.0f;
-        /* An unplugged input is not silent; keep its noise out of the mix. */
-        external = external_input_gate.Process(external);
-        const float external_pumped = added_performance_fx.pump.Process(
-            external, perf_quarter_note_ms);
+        // The inputs as they arrived: what the bypass sends to the mix.
+        const float external_direct = external;
+        const uint8_t ext_route = ext_in_route;
+        ext_bypass_mix += ((ext_route == 2 ? 1.0f : 0.0f) - ext_bypass_mix) *
+                          RAW_909_SOURCE_SMOOTH_A;
+        if(ext_route == 2 ? ext_bypass_mix > 0.9999f : ext_bypass_mix < 0.0001f)
+            ext_bypass_mix = ext_route == 2 ? 1.0f : 0.0f;
+        const bool ext_bypassed = ext_bypass_mix >= 1.0f;
+        float external_pumped;
+        if(ext_bypassed)
+        {
+            // Nothing of the stage runs on the input. The PUMP keeps its
+            // clock (it is fed silence) so it is in step when it returns.
+            (void)added_performance_fx.pump.Process(0.0f, perf_quarter_note_ms);
+            external_pumped = external;
+        }
+        else
+        {
+            /* An unplugged input is not silent; idle, the gate keeps its
+             * noise out of the mix. In use the gate stays open: it shut on
+             * anything under -46 dBFS, which chopped a quiet source. */
+            external = external_input_gate.Process(external, ext_route != 0);
+            external_pumped = added_performance_fx.pump.Process(
+                external, perf_quarter_note_ms);
+        }
 #endif
         KickVoiceOut voice, previous_voice;
         kick_voice_previous.Process(previous_voice);
@@ -8995,9 +9022,22 @@ static void AudioCallback(
 #if KICK_AUDIO_IN
         const float external_share = 1.0f - external_kick_mode_mix;
         ext_sidechain_key = output_sample * external_share;
-        const float external_ducked = external_share * ext_sidechain.Process(
-            external_pumped, ext_sidechain_key,
-            ExtSidechainCompressor::Onset(raw_kick_age_samples));
+        float external_ducked;
+        if(ext_bypassed)
+        {
+            // Bypass: the compressor is not run at all.
+            external_ducked = external_share * external_direct;
+            ext_was_bypassed = true;
+        }
+        else
+        {
+            if(ext_was_bypassed){ ext_sidechain.Reset(); ext_was_bypassed = false; }
+            const float processed = ext_sidechain.Process(
+                external_pumped, ext_sidechain_key,
+                ExtSidechainCompressor::Onset(raw_kick_age_samples));
+            external_ducked = external_share *
+                (processed + (external_direct - processed) * ext_bypass_mix);
+        }
         output_sample += external_ducked;
 #else
         const float external_ducked = 0.0f;   // parked: the kick alone
@@ -9616,6 +9656,7 @@ static void ResetAudioDspState()
 {
     ResetEuroOutputs();
     external_input_gate.Reset();
+    ext_in_route = 0; ext_bypass_mix = 0.0f; ext_was_bypassed = false;
     ext_sidechain.Reset();
     ext_sidechain_key = 0.0f;
     kick_voice.Reset();

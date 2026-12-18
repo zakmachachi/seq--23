@@ -237,13 +237,36 @@ SEQ-23 sends its controls on the Kick Seed's MIDI channel (`ExtInProtocol.h`):
 | 15 | RELEASE | 20 ms .. 1 s |
 | 16 | IN LEVEL, the input's volume | 0 muted, 100 = 0 dB, 127 = +10.8 dB |
 | 17 | SC HPF, the high-pass the detector hears the kick through | 0 AUTO, 1 = 40 Hz .. 127 = 2 kHz |
+| 18 | ROUTE, what stands between the inputs and the mix | 0..31 idle, 32..95 in use, 96..127 bypass |
+
+ROUTE:
+
+- **idle** is the power-on state, and what SEQ-23 sets outside EXT IN. The
+  input gate is in the path: it keeps the pickup of an unplugged socket out of
+  the mix, opens at -36 dBFS (average) and shuts again under -46 dBFS.
+- **in use** is what SEQ-23 sets while channel 7 is in EXT IN. There is no
+  gate: a source plays at any level. With the gate in the path a quiet source
+  was chopped: it shut 250 ms after the level fell under -46 dBFS and opened
+  again on the next loud moment, which at the bench sounded like the input
+  jumping in level and distorting once the kick was taken away.
+- **bypass** (K6 press on SEQ-23's EXT IN page) sends the two inputs to the
+  mix as they are, sample for sample: no gate, no PUMP, no compressor, no
+  IN LEVEL, and the compressor is not run at all. It fades in and out over
+  5 ms. If something on the input is still wrong in bypass, it is not this
+  stage.
+
+Nothing on this path is oversampled, filtered or delayed. From input to mix
+it is a sum of the two inputs, the gate's gain (idle only), the PUMP's gain,
+the compressor's gain, and the addition to the kick. The 4x oversampling is
+inside the kick's distortion only, which the input never enters (unless EXT
+KICK is on, which sends the input through the kick's chain instead).
 
 At boot the compressor is off and the input passes at unity, bit for bit. On
 SEQ-23, channel 7 becomes its page: MENU 4, K1 press takes channel 7 from NONE
 to EXT IN (it then sends no MIDI). MENU 1 shows the knobs: K1 DEPTH (press:
 on/off), K2 RATIO, K3 ATTACK, K4 RELEASE, K5 IN LEVEL, K6 SC HPF (fully left:
-AUTO). Leaving the mode switches the compressor off and puts the input back at
-unity.
+AUTO; press: bypass). Leaving the mode switches the compressor off, puts the
+input back at unity and the route back to idle.
 
 The detector takes the finished kick (after its own bus compressor and KICK
 GAIN, so a louder kick ducks more). It is built so that the hit ducks the
