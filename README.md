@@ -5,7 +5,7 @@
 
 ![The seq-23 prototype](./images/prototype_v2.jpeg)
 
-seq-23 is a prototype of a 7-channel, 16-step hardware MIDI sequencer built on a Teensy 4.1, with its own kick drum and synth voices running on Daisy Seed boards. It is made for playing hard techno live: generative patterns, a kick you can shape and perform from the step buttons, and an audio input the kick ducks.
+seq-23 is a prototype of a 7-channel, 16-step hardware MIDI sequencer built on a Teensy 4.1, with its own kick drum and synth voices running on Daisy Seed boards.
 
 > [!WARNING]
 > **Status:** WORK IN PROGRESS. This is an ongoing prototype, not a finished product: use it at your own risk and expect frequent, breaking changes.
