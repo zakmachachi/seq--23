@@ -30,6 +30,11 @@
 //      the compressor and IN LEVEL are set to, the compressor is not run,
 //      and the kick is the same. Switching the bypass in and out does not
 //      click.
+//  11. Even work: in 2-sample blocks, as on the Seed, the gain computer runs
+//      exactly once in every block, compressor on or off, kick or no kick
+//      (it ran in one block out of eight: a 3 kHz burst of work, and bursts
+//      at an audible rate reach the board's output as noise). In bypass it
+//      does not run at all.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -324,6 +329,36 @@ int main()
         ok = step < slope * 1.02 && fabs(before + 12) < 0.05 && fabs(during) < 0.001 && fabs(after + 12) < 0.05;
         printf("%s  switching the bypass in and out (IN LEVEL -12 dB): the input is at %.2f dB, then %.4f dB, then %.2f dB; largest step between two samples %.5f (the tone's own slope: %.5f)\n",
                ok ? "PASS" : "FAIL", before, during, after, step, slope);
+        fail |= !ok;
+    }
+    // 11. even work
+    {
+        bool ok = true; unsigned worst_low = 9, worst_high = 0, bypass_runs = 0;
+        for(int kind = 0; kind < 3; ++kind)        // 0 on, 1 off, 2 bypass
+        {
+            ext_sidechain = ExtSidechainCompressor();
+            try{ firmware_main(); }catch(const daisy::HostAudioStarted&){}
+            kick_trigger_pending = false; perf_quarter_note_ms = 400.f; daisy::System::now_ms = 0;
+            CC(extin::ENABLE, kind == 0 ? 127 : 0); CC(extin::DEPTH, 127);
+            CC(extin::ROUTE, kind == 2 ? extin::ROUTE_BYPASS : extin::ROUTE_IN_USE);
+            float a[2], b[2] = {0, 0}, l[2], r[2];
+            const float* in[2] = {a, b}; float* out[2] = {l, r};
+            for(size_t n = 0; n < 96000; n += 2)
+            {
+                if(n % PERIOD == 0 && n < 48000) Midi(0x90 | MIDI_CHANNEL_KICK, 36, 110);   // kicks, then none
+                a[0] = a[1] = 0.05f;
+                const uint32_t before = ext_sidechain.control_runs;
+                hw.callback(in, out, 2);
+                const unsigned runs = ext_sidechain.control_runs - before;
+                if(n < 4800) continue;             // the bypass is fading in
+                if(kind == 2) bypass_runs += runs;
+                else { if(runs < worst_low) worst_low = runs; if(runs > worst_high) worst_high = runs; }
+                daisy::System::now_ms = uint32_t((n + 2) * 1000ull / 48000ull);
+            }
+        }
+        ok = worst_low == 1 && worst_high == 1 && bypass_runs == 0;
+        printf("%s  even work: the gain computer runs %u to %u times a block with the compressor on or off (1 s of kicks, 1 s of none); in bypass %u times in 2 s\n",
+               ok ? "PASS" : "FAIL", worst_low, worst_high, bypass_runs);
         fail |= !ok;
     }
     return fail;

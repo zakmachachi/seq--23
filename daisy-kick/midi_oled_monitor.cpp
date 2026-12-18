@@ -2238,9 +2238,12 @@ struct KickSidechainReverb
         if(amount==0.f && amount_smooth<1e-7f)amount_smooth=0.f;
         const float x=amount_smooth;
         const float echo_mix=dub_path?1.f:SmoothstepAdded(Clamp01Added((x-.65f)/.35f));
-        // Update at 1 kHz; hysteresis rejects clock jitter. Fixed read heads
-        // crossfade over 50 ms, rather than pitching a moving delay line.
-        if(++clock_divider>=48)
+        // Checked once in every audio block (it was once a millisecond: a
+        // small burst of work at 1 kHz, and this board turns work in bursts
+        // at an audible rate into noise on its output). Hysteresis rejects
+        // clock jitter. Fixed read heads crossfade over 50 ms, rather than
+        // pitching a moving delay line.
+        if(++clock_divider>=AUDIO_BLOCK_SIZE)
         {
             clock_divider=0;
             float ratio=dub_path?.75f:REVERB_ECHO_QUARTER_NOTES;
@@ -4575,9 +4578,11 @@ static inline float BankTan(float x)
     const float x2 = x * x;
     return x * (1.f + x2 * (0.33333333f + x2 * (0.13333333f + x2 * (0.05396825f + x2 * 0.02186949f))));
 }
-// Milliseconds for which a BPF centre still glides at the knob's pace (set
-// by the frequency CCs, cleared by whatever else moves the centre).
-static volatile uint16_t macro_bpf_knob_glide_ms[3] = {0, 0, 0};
+// Samples for which a BPF centre still glides at the knob's pace (set to
+// BPF_KNOB_HOLD_SAMPLES by the frequency CCs, cleared by whatever else moves
+// the centre). Counted down a block at a time, the same work in every block.
+static volatile uint16_t macro_bpf_knob_glide_samples[3] = {0, 0, 0};
+static constexpr uint16_t BPF_KNOB_HOLD_SAMPLES = 12000;   // 250 ms
 #ifndef KICK_BPF_KNOB_GLIDE_MS
 #define KICK_BPF_KNOB_GLIDE_MS 40.0f
 #endif
@@ -4625,7 +4630,7 @@ struct MacroBpfReturnBank
     float feed_hp_1 = 0.f, feed_hp_2 = 0.f;
     Biquad feed_notch;
     float notch_hz = 0.f;
-    unsigned update_samples = 0, ramp_samples = 0;
+    unsigned ramp_samples = 0;
     bool idle = true;
     // Two poles at 120 Hz: expf(-2*pi*120/48000).
     static constexpr float FEED_HP_POLE_A = 0.98441477f;
@@ -4677,7 +4682,7 @@ struct MacroBpfReturnBank
         }
         ClearFeed();
         if(notch_hz == 0.f) SetFundamental(55.f);
-        update_samples = ramp_samples = 0;
+        ramp_samples = 0;
         idle = true;
     }
     /* Called once a block. Each centre glides to its target: in 5 ms for a
@@ -4693,11 +4698,10 @@ struct MacroBpfReturnBank
      * noisy even with BPF MIX at 0. */
     void Update(unsigned samples = 8)
     {
-        update_samples += samples;
-        if(update_samples >= 48)
+        for(int i = 0; i < 3; ++i)
         {
-            update_samples -= 48;
-            for(int i = 0; i < 3; ++i) if(macro_bpf_knob_glide_ms[i]) --macro_bpf_knob_glide_ms[i];
+            const unsigned left = macro_bpf_knob_glide_samples[i];
+            macro_bpf_knob_glide_samples[i] = uint16_t(left > samples ? left - samples : 0u);
         }
         if(idle)
         {
@@ -4714,7 +4718,7 @@ struct MacroBpfReturnBank
             if(current_hz[i] == target && configured_hz[i] == target) continue;
             // 1 - exp(-x) for x = block length / glide time, as x / (1 + x/2).
             const float x = float(samples) * (1.f / 48.f) *
-                (macro_bpf_knob_glide_ms[i] ? BPF_KNOB_GLIDE_A : .2f);
+                (macro_bpf_knob_glide_samples[i] ? BPF_KNOB_GLIDE_A : .2f);
             current_hz[i] += (target - current_hz[i]) * (x / (1.f + .5f * x));
             // Land exactly, but only from very close: a target that creeps
             // every block (a slow sweep) must not be caught up in one step.
@@ -5017,17 +5021,21 @@ static KickBusCompressor kick_bus_compressor;
  *   curve      DEPTH is the threshold, RATIO the slope, 6 dB soft knee
  *   ballistics ATTACK and RELEASE smooth the gain reduction in dB
  *
- * The Seed has little time to spare, so the gain computer runs once every 16
- * samples (3 kHz) and the gain is ramped in between; per sample it costs the
- * high-pass, a square, a compare, an add and a multiply.
+ * The gain computer runs once in every audio block (every 2 samples), so
+ * every block does the same amount of work. It used to run every 16 samples
+ * to save time: 120 to 180 cycles in one block out of eight, a burst of work
+ * 3000 times a second, whether the compressor was on or off. Work in bursts
+ * at an audible rate reaches this board's analogue output as noise (see
+ * MacroBpfReturnBank::Update), and at the bench the input was much cleaner
+ * with the stage bypassed. test/ext_in/sidechain.cpp holds it even.
  */
 struct ExtSidechainCompressor
 {
-    static constexpr uint32_t CONTROL_SAMPLES = 16;
-    static constexpr uint32_t BUCKET_TICKS = 27;            // 9 ms
+    static constexpr uint32_t CONTROL_SAMPLES = AUDIO_BLOCK_SIZE;
+    static constexpr uint32_t BUCKET_TICKS = 432 / CONTROL_SAMPLES;   // 9 ms
     static constexpr float KNEE = 1.0f;                     // 6 dB, in log2 units
     static constexpr float SUSTAIN_MARGIN = 0.5f;           // 3 dB, in log2 units
-    // 16 samples / 500 ms.
+    // One tick / 500 ms.
     static constexpr float SUSTAIN_A = float(CONTROL_SAMPLES) / (0.5f * SAMPLE_RATE);
     // Quieter than this is silence to the sustain average (the lowest
     // threshold is -48 dBFS), so it finds a long kick within a second or two.
@@ -5049,6 +5057,7 @@ struct ExtSidechainCompressor
     float key_level = LEVEL_FLOOR, sustain = LEVEL_FLOOR;   // log2 units
     float reduction = 0.0f;                                 // log2 units, >= 0
     float gain = 1.0f, gain_goal = 1.0f, gain_step = 0.0f;
+    uint32_t control_runs = 0;                              // for the tests
     void Reset()
     {
         peak[0] = peak[1] = peak[2] = block_peak = 0.0f;
@@ -5092,6 +5101,7 @@ struct ExtSidechainCompressor
     }
     void Control()
     {
+        ++control_runs;
         Tune();
         if(block_peak > peak[bucket]) peak[bucket] = block_peak;
         power[bucket] += block_power;
@@ -7825,19 +7835,19 @@ static bool HandleSixMacroCC(
         case CC_BPF_LAYER1_FREQUENCY:
             macro_bpf_target_hz[0] =
                 MacroBpfFrequencyHz(v);
-            macro_bpf_knob_glide_ms[0] = 250;
+            macro_bpf_knob_glide_samples[0] = BPF_KNOB_HOLD_SAMPLES;
             return true;
 
         case CC_BPF_LAYER2_FREQUENCY:
             macro_bpf_target_hz[1] =
                 MacroBpfFrequencyHz(v);
-            macro_bpf_knob_glide_ms[1] = 250;
+            macro_bpf_knob_glide_samples[1] = BPF_KNOB_HOLD_SAMPLES;
             return true;
 
         case CC_BPF_LAYER3_FREQUENCY:
             macro_bpf_target_hz[2] =
                 MacroBpfFrequencyHz(v);
-            macro_bpf_knob_glide_ms[2] = 250;
+            macro_bpf_knob_glide_samples[2] = BPF_KNOB_HOLD_SAMPLES;
             return true;
 
         case CC_BPF_LAYER_COUNT:
@@ -8100,7 +8110,7 @@ static bool HandleSixMacroCC(
                 ? 0 : static_cast<uint8_t>(macro_bpf_layer_count - 1);
             if(index > 2) index = 2;
             macro_bpf_target_hz[index] = MacroBpfFrequencyHz(v);
-            macro_bpf_knob_glide_ms[index] = 250;
+            macro_bpf_knob_glide_samples[index] = BPF_KNOB_HOLD_SAMPLES;
             return true;
         }
 
@@ -8666,7 +8676,7 @@ static void AudioCallback(
     // A held pad or the LFO owns the centres: they move at its pace (5 ms),
     // and so does the return to the knob's values when it lets go.
     if(raw_bpf_engaged || raw_kick_bpf_override)
-        for(int band = 0; band < 3; ++band) macro_bpf_knob_glide_ms[band] = 0;
+        for(int band = 0; band < 3; ++band) macro_bpf_knob_glide_samples[band] = 0;
     if(bpf_lfo_on)
     {
         macro_bpf_layer_count = 1;

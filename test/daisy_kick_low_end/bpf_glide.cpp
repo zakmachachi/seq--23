@@ -62,7 +62,7 @@ static std::vector<float> Sweep(int mode)
     for(size_t n = 0; n < 48000 * 4; n += 2)
     {
         const double ph = fmod(double(n) / 96000.0, 2.0), v = 20 + 90 * (ph < 1 ? ph : 2 - ph);
-        if(mode == 2){ macro_bpf_target_hz[0] = MacroBpfFrequencyHz(float(v / 127.0)); macro_bpf_knob_glide_ms[0] = 250; }
+        if(mode == 2){ macro_bpf_target_hz[0] = MacroBpfFrequencyHz(float(v / 127.0)); macro_bpf_knob_glide_samples[0] = BPF_KNOB_HOLD_SAMPLES; }
         else { const int iv = int(lround(v)); if(iv != last){ CC(CC_BPF_LAYER1_FREQUENCY, iv); last = iv; } }
         Render(2, &out);
     }

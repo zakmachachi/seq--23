@@ -255,6 +255,19 @@ ROUTE:
   5 ms. If something on the input is still wrong in bypass, it is not this
   stage.
 
+The stage does the same amount of work in every audio block. Its gain
+computer used to run every 16 samples, compressor on or off: 120 to 180
+cycles in one block out of eight, a burst of work 3000 times a second, and
+only the bypass stopped it. On this board work in bursts at an audible rate
+reaches the analogue output as noise (see the BPF bank above), and at the
+bench the input was much cleaner in bypass. It now runs once in every block.
+Two smaller once-a-millisecond jobs that ran in every mode (the reverb's
+echo-time check and the BPF knob's timer, about 50 cycles together) are
+spread the same way. On an emulated Cortex-M7 with no kick playing, the work
+per block now varies by about 1 cycle from block to block, on the compressor
+path (2725 cycles) and in bypass (2452) alike; it was 46 and 10. Whether the
+board is quieter for it has not been heard yet.
+
 Nothing on this path is oversampled, filtered or delayed. From input to mix
 it is a sum of the two inputs, the gate's gain (idle only), the PUMP's gain,
 the compressor's gain, and the addition to the kick. The 4x oversampling is
